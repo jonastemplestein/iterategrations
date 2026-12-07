@@ -307,7 +307,19 @@ function deviceFor(mind: Mind, client: string): Promise<VoiceDevice<VoiceContext
     throw new Error("A sales client must never provision a general mind agent.");
   let device = devices.get(client);
   if (!device) {
-    const connected = connectVoiceDevice(mind, { client });
+    // a number that is no member's: the voice app gives its live model the outside person's rules
+    const connected = connectVoiceDevice(
+      isMember(client.slice("phone-".length))
+        ? mind
+        : {
+            voice: {
+              ensureVoiceDevice: (options) =>
+                mind.voice.ensureVoiceDevice({ ...options, outside: true } as never),
+            },
+            cd: (context) => mind.cd(context),
+          },
+      { client },
+    );
     device = connected;
     devices.set(client, connected);
     connected.catch(() => {
@@ -327,6 +339,8 @@ async function salesDevice(mind: Mind, current: ActiveCall): Promise<VoiceDevice
   if (!sales) throw new Error("The sales prompt has not been loaded.");
   const path = `/voice/${sales.client}`;
   const agentPath = `/agents/voice/${sales.client}`;
+  // the voice app at its tip, as its own ensureVoiceDevice loads a device's relay
+  const voiceTip = await mind.repos.get("/repos/voice").tip();
   await mind.cd(path).append(
     {
       type: "events.iterate.com/itx/rewrite-rule-configured",
@@ -351,8 +365,15 @@ async function salesDevice(mind: Mind, current: ActiveCall): Promise<VoiceDevice
             "voice-agent",
             {
               className: "VoiceAgentDurableObject",
-              mainModule: "voice.ts",
-              source: ["itx", ["cd", "/"], "config"],
+              mainModule: "worker.ts",
+              source: [
+                "itx",
+                ["cd", "/"],
+                "repos",
+                ["get", "/repos/voice"],
+                ["files", { commitOid: voiceTip, forImporter: true }],
+              ],
+              cacheKey: `voice:${voiceTip}`,
             },
           ],
           "processEventBatch",
@@ -364,7 +385,11 @@ async function salesDevice(mind: Mind, current: ActiveCall): Promise<VoiceDevice
         ],
       },
     },
-    { type: "events.iterate.com/voice-agent/device-provisioned", payload: { agentPath } },
+    // the live model's own instructions: the sales prompt, for an outside person
+    {
+      type: "events.iterate.com/voice-agent/device-provisioned",
+      payload: { agentPath, outside: true, instructions: sales.prompt },
+    },
   );
   const device = await connectVoiceDevice(
     {

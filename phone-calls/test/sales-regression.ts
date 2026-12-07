@@ -50,7 +50,7 @@ try {
     ...mind.itx,
     repos: {
       get: (path: string) => {
-        assert.equal(path, "/repos/config");
+        assert.ok(path === "/repos/config" || path === "/repos/voice");
         return { tip: async () => "test-commit", readFile: async () => prompt };
       },
     },
