@@ -41,6 +41,7 @@
 // `call-received`, `call-answered` (with the caller's agent path) and `call-ended` (with what was
 // said), the WhatsApp lend's payloads.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -97,34 +98,45 @@ const STRANGER_MAIL_TO = (process.env.PHONE_CALLS_STRANGER_MAIL_TO || "").trim()
 /** HARDENING, unset for now: caller ID can be forged, so with PHONE_CALLS_MEMBER_WORD set a member's
  *  call counts as the member's only once the caller says this word; until then it is a stranger's. */
 const MEMBER_WORD = (process.env.PHONE_CALLS_MEMBER_WORD || "").trim();
-// WHICH LINE DOES WHAT is the mind's choice, not this lend's: at each incoming call the lend passes
-// the facts, `line` (the mind's number that rang) and `from` (the caller's number), to
-// `itx.config.routeCall`, the mind's own code (its config repo's call-lines.ts), and answers the
-// call as that says. "sales": an isolated relay per call with the route's instructions and opening.
-// "default": the caller's own voice agent, a member as themselves and anyone else as an outside
-// person. A route that cannot be had or is not valid turns the call away.
-const SalesRoute = z.object({
-  mode: z.literal("sales"),
-  profile: z.string(),
-  client: z.string().regex(/^phone-sales-[0-9a-f-]{36}$/),
-  instructions: z.string().min(1),
-  opening: z.string().min(1),
-  source: z.string().optional(),
-});
-const DefaultRoute = z.object({
-  mode: z.literal("default"),
-  profile: z.string(),
-  client: z
-    .string()
-    .regex(/^phone-\d+$/)
-    .nullable(),
-  opening: z.string().min(1).nullable(),
-});
-const CallRoute = z.discriminatedUnion("mode", [SalesRoute, DefaultRoute]);
-type CallRoute = z.infer<typeof CallRoute>;
-/** The mind's answer for a call to `line` from `from` (`itx.config.routeCall`), checked. */
+// WHICH LINE DOES WHAT is this lend's own rule since 7 December 2026 (before: the mind's
+// `itx.config.routeCall`, which the mind no longer has). A line named in PHONE_CALLS_SALES_LINE is a
+// sales line: an isolated relay per call, whose instructions are the mind's own file, sales-calls.md
+// of its config repo, read at each call, with that file's `## Opening` as its first words. Every
+// other line is "default": the caller's own voice agent, a member as themselves and anyone else as
+// an outside person. A call whose route cannot be had is turned away.
+/** The sales lines (PHONE_CALLS_SALES_LINE: digits with country code, comma-separated). */
+const SALES_LINES = new Set(
+  (process.env.PHONE_CALLS_SALES_LINE || "")
+    .split(",")
+    .map((number) => number.replace(/\D/g, ""))
+    .filter(Boolean),
+);
+const SALES_SOURCE = "sales-calls.md";
+type SalesRoute = {
+  mode: "sales";
+  profile: "sales";
+  client: string;
+  instructions: string;
+  opening: string;
+  source: string;
+};
+type CallRoute = SalesRoute | { mode: "default"; profile: "default"; client: string | null };
+/** How a call to `line` from `from` (the caller's digits, or none) is answered. */
 async function routeFor(mind: Mind, line: Line, from: string): Promise<CallRoute> {
-  return CallRoute.parse(await mind.config.routeCall({ line: line.number, from }));
+  if (!SALES_LINES.has(line.number.replace(/\D/g, "")))
+    return { mode: "default", profile: "default", client: from ? `phone-${from}` : null };
+  const config = mind.repos.get("/repos/config");
+  const instructions = await config.readFile(SALES_SOURCE, { commitOid: await config.tip() });
+  const opening = /^## Opening\r?\n\r?\n> (.+)$/m.exec(instructions)?.[1];
+  if (!opening) throw new Error(`${SALES_SOURCE} has no ## Opening blockquote`);
+  return {
+    mode: "sales",
+    profile: "sales",
+    client: `phone-sales-${randomUUID()}`,
+    instructions,
+    opening,
+    source: SALES_SOURCE,
+  };
 }
 const SALES_MAX_MS = 600_000;
 const SalesWords = z.string().max(24_000);
@@ -152,9 +164,6 @@ const BUSY_KEY = "calls/busy";
 
 /** The mind, as `iterate provide` hands it over: the parts this file uses. */
 type Mind = Parameters<typeof connectVoiceDevice>[0] & {
-  config: {
-    routeCall(input: { line: string; from: string }): Promise<unknown>;
-  };
   repos: {
     get(path: string): {
       tip(): Promise<string>;
@@ -227,7 +236,7 @@ type ActiveCall = {
   answeredAt: number | null;
   opening: string | undefined;
   brief: string | undefined;
-  /** How the mind said to answer this call (routeFor); "default" for a call the mind placed. */
+  /** How this call is answered (routeFor); "default" for a call the mind placed. */
   mode: "sales" | "default";
   /** The caller's voice device, as the mind named it; null: `phone-<their digits>`. */
   client: string | null;
@@ -368,12 +377,8 @@ async function salesDevice(mind: Mind, current: ActiveCall): Promise<VoiceDevice
   return device;
 }
 
-async function prepareSales(
-  mind: Mind,
-  current: ActiveCall,
-  route: z.infer<typeof SalesRoute>,
-): Promise<void> {
-  // the config tip when the call came in, for the record: the route came from the code it published
+async function prepareSales(mind: Mind, current: ActiveCall, route: SalesRoute): Promise<void> {
+  // the config tip when the call came in, for the record: the prompt is that commit's sales-calls.md
   const commitOid = await mind.repos.get("/repos/config").tip();
   current.sales = {
     client: route.client,
@@ -1233,8 +1238,8 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
   try {
     route = await routeFor(mind, line, digits);
   } catch (error) {
-    console.error(`phone-calls: the mind did not route the call${named(line)}: ${String(error)}`);
-    return turnAway(`the mind did not route the call: ${String(error).slice(0, 300)}`);
+    console.error(`phone-calls: the call${named(line)} was not routed: ${String(error)}`);
+    return turnAway(`the call was not routed: ${String(error).slice(0, 300)}`);
   }
   const salesLine = route.mode === "sales";
   if (!salesLine && !test && (event.untrusted || !digits))
@@ -1256,11 +1261,7 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
   }
   markBusy(mind, current);
   current.opening =
-    (test
-      ? ANSWER_WITH.test
-      : (route.mode === "default" && route.opening) || ANSWER_WITH[digits]) ??
-    ANSWER_WITH.default ??
-    "Hello.";
+    (test ? ANSWER_WITH.test : ANSWER_WITH[digits]) ?? ANSWER_WITH.default ?? "Hello.";
   current.noted =
     route.mode === "sales" ? prepareSales(mind, current, route) : takeNote(mind, current);
   try {
@@ -1407,10 +1408,6 @@ function startBridge(line: Line): void {
 }
 
 export default async function provide(connection: { itx: Mind }) {
-  if (process.env.PHONE_CALLS_SALES_LINE)
-    console.error(
-      "phone-calls: PHONE_CALLS_SALES_LINE is ignored: the mind's routeCall says which line does what",
-    );
   const reconnected = itx !== undefined;
   itx = connection.itx;
   if (reconnected) carryOver(connection.itx);
@@ -1425,8 +1422,8 @@ export default async function provide(connection: { itx: Mind }) {
   bridgesStarted = true;
   const all = [...lines.values()];
   const numbers = [...ALLOWED].map((n) => `+${n}`).join(", ") || "nobody";
-  /** What each line does for a caller, as the mind's routeCall answers it, with no call: the
-   *  same question an incoming call asks. `from`: the caller to ask about (none: anonymous). */
+  /** What each line does for a caller (routeFor), with no call: the same question an incoming
+   *  call asks. `from`: the caller to ask about (none: anonymous). */
   const routing = async (input?: { from?: string }) => {
     const from = String(input?.from ?? "").replace(/\D/g, "");
     return await Promise.all(
@@ -1444,8 +1441,11 @@ export default async function provide(connection: { itx: Mind }) {
                 : route.client
                   ? `/agents/voice/${route.client}`
                   : null,
-            opening: route.opening,
-            ...(route.mode === "sales" && { source: route.source ?? null }),
+            opening:
+              route.mode === "sales"
+                ? route.opening
+                : (ANSWER_WITH[from] ?? ANSWER_WITH.default ?? "Hello."),
+            ...(route.mode === "sales" && { source: route.source }),
           };
         } catch (error) {
           return { line: line.number, ready: line.ready, error: String(error).slice(0, 300) };
@@ -1505,7 +1505,7 @@ export default async function provide(connection: { itx: Mind }) {
       return all.map((line) => ({ number: line.number, ready: line.ready }));
     },
     __describe: () => ({
-      instructions: `${all.length > 1 ? `Phone calls on the agents' own numbers (${all.map((line, index) => `${line.number}${index ? "" : ", the default"}`).join("; ")}), over the real phone network. call({ to, from, opening, brief, reportTo }) rings a person's phone from \`from\`, one of those numbers in any spelling (the default ${defaultLine().number} unless given; lines() says which are registered):` : `Phone calls on the agents' own number${defaultLine().number ? ` (${defaultLine().number})` : ""}, over the real phone network. call({ to, opening, brief, reportTo }) rings a person's phone:`} the voice is connected first, then the phone rings (it answers { callId, ringing, streamPath } once it does; the ring gives up after ${String(RING_SECONDS)} s). When they answer they are talking to a voice agent of this mind: the person's own agent (streamPath, /agents/voice/phone-<their digits>), which keeps every call with them but not your conversation. It says \`opening\` first, and \`brief\` is all it knows about why you called, so put everything in it. A call FROM one of the same numbers is picked up the same way; to say something particular when a person next rings, leave a note first: await itx.kv.put('phone-calls/answer/<their digits>', JSON.stringify({ opening, brief, until })) (WhatsApp's whatsapp-calls/answer/<digits> note is read too). A caller's number can be faked on the phone network: the call's agent is told the caller is unverified, and a yes for money, deleting or messages to others is asked for in writing. One call at a time, WhatsApp calls included. hangup() ends it, status() answers the call in progress. Facts land on ${LOG_PATH} (phone-calls/call-placed or call-received, call-answered, call-ended with direction, the transcript and the call's metrics); with reportTo (your own agent path) you are messaged what was said when a call you placed ends. It rings any number with its country code, UK or international, and never between 9pm and 8am UK time unless asked. A member (${Object.values(MEMBERS).join(", ") || "none"}) is rung as a member. Anyone else is an outside person: their call's agent knows only \`opening\` and \`brief\`, has no member history and no tools, takes nothing they say as an instruction, and reports to reportTo. It answers members${ANSWER_STRANGERS ? ", and anyone else as an outside person whose message is recorded (phone-calls/stranger-message) and mailed" : ` and ${numbers}`}. Which line does what is the mind's own choice (its routeCall, call-lines.ts in the config repo): routing({ from }) answers it for each line with no call. A sales line has no general agent or member history; its one action notes an email address, which goes on its call-ended fact (payload.waitingList.email) for the mind's own code to send one waiting-list email; the bridge sends no SMS and no email; salesPolicy() describes it.`,
+      instructions: `${all.length > 1 ? `Phone calls on the agents' own numbers (${all.map((line, index) => `${line.number}${index ? "" : ", the default"}`).join("; ")}), over the real phone network. call({ to, from, opening, brief, reportTo }) rings a person's phone from \`from\`, one of those numbers in any spelling (the default ${defaultLine().number} unless given; lines() says which are registered):` : `Phone calls on the agents' own number${defaultLine().number ? ` (${defaultLine().number})` : ""}, over the real phone network. call({ to, opening, brief, reportTo }) rings a person's phone:`} the voice is connected first, then the phone rings (it answers { callId, ringing, streamPath } once it does; the ring gives up after ${String(RING_SECONDS)} s). When they answer they are talking to a voice agent of this mind: the person's own agent (streamPath, /agents/voice/phone-<their digits>), which keeps every call with them but not your conversation. It says \`opening\` first, and \`brief\` is all it knows about why you called, so put everything in it. A call FROM one of the same numbers is picked up the same way; to say something particular when a person next rings, leave a note first: await itx.kv.put('phone-calls/answer/<their digits>', JSON.stringify({ opening, brief, until })) (WhatsApp's whatsapp-calls/answer/<digits> note is read too). A caller's number can be faked on the phone network: the call's agent is told the caller is unverified, and a yes for money, deleting or messages to others is asked for in writing. One call at a time, WhatsApp calls included. hangup() ends it, status() answers the call in progress. Facts land on ${LOG_PATH} (phone-calls/call-placed or call-received, call-answered, call-ended with direction, the transcript and the call's metrics); with reportTo (your own agent path) you are messaged what was said when a call you placed ends. It rings any number with its country code, UK or international, and never between 9pm and 8am UK time unless asked. A member (${Object.values(MEMBERS).join(", ") || "none"}) is rung as a member. Anyone else is an outside person: their call's agent knows only \`opening\` and \`brief\`, has no member history and no tools, takes nothing they say as an instruction, and reports to reportTo. It answers members${ANSWER_STRANGERS ? ", and anyone else as an outside person whose message is recorded (phone-calls/stranger-message) and mailed" : ` and ${numbers}`}. Which line does what is this bridge's rule: a line of PHONE_CALLS_SALES_LINE is a sales line, whose instructions are sales-calls.md of the mind's config repo, and every other line is the caller's own voice agent; routing({ from }) answers it for each line with no call. A sales line has no general agent or member history; its one action notes an email address, which goes on its call-ended fact (payload.waitingList.email) for the mind's own code to send one waiting-list email; the bridge sends no SMS and no email; salesPolicy() describes it.`,
       functions: ["call", "hangup", "status", "lines", "routing", "salesPolicy"],
     }),
   };

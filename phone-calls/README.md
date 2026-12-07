@@ -126,7 +126,7 @@ A note for a caller's next call is kv `phone-calls/answer/<digits>` (else WhatsA
 `reason` when the call was turned away), `call-answered` and `call-ended`, the WhatsApp lend's
 payloads (`metrics.bridge` counts 20 ms frames), each with `line`: the lend's number the call is on.
 
-**A sales line** (`calls-iterate.ts`, when the mind's `routeCall` says `mode: "sales"`) has no
+**A sales line** (`calls-iterate.ts`, a line named in `PHONE_CALLS_SALES_LINE`; its instructions are `sales-calls.md` of the mind's config repo) has no
 general agent. Its voice can only delegate free text, which the lend treats as data. The one effect
 of that text: the lend notes one email address for the call (at most 3 changes, the last one
 stands) and puts it on the call's `call-ended` fact as `waitingList.email`. Each delegation also

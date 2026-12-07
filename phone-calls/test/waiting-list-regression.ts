@@ -10,7 +10,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pretendMind, until } from "./pretend-mind.ts";
-import { pretendRoutes } from "./pretend-routes.ts";
 import { emailIn, WAITING_LIST_CHANGES } from "../waiting-list.ts";
 
 // emailIn: the one address in free text, or why there is none
@@ -50,6 +49,7 @@ Object.assign(process.env, {
   FAKE_BRIDGE_LOG: join(dir, "log-{line}.jsonl"),
   PHONE_SIP_NUMBERS: `+${other},+${sales}`,
   PHONE_SIP_PASSWORD_DIR: passwords,
+  PHONE_CALLS_SALES_LINE: `+${sales}`,
   PHONE_CALLS_MEMBERS: JSON.stringify({ [member]: "Sam" }),
   PHONE_CALLS_ANSWER_STRANGERS: "1",
   PHONE_CALLS_STRANGER_MAIL_TO: "grace@example.org",
@@ -71,14 +71,14 @@ try {
     ...mind.itx,
     config: {
       sendSms: async (input: unknown) => void smsSent.push(input),
-      routeCall: pretendRoutes({
-        lines: [other, sales],
-        sales: [sales],
-        instructions: () => "## Opening\n\n> Hello.\n\nAsk for an email address.",
-      }).routeCall,
     },
     email: { send: async (input: unknown) => void emailsSent.push(input) },
-    repos: { get: () => ({ tip: async () => "test" }) },
+    repos: {
+      get: () => ({
+        tip: async () => "test",
+        readFile: async () => "## Opening\n\n> Hello.\n\nAsk for an email address.",
+      }),
+    },
     cd: (path: string) => {
       const context = mind.itx.cd(path);
       return {
