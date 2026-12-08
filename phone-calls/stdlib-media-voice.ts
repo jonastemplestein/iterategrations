@@ -461,13 +461,8 @@ export async function connectVoiceDevice<M extends VoiceMind>(
         async speak(text: string) {
           if (closed) return;
           await mind.cd(callContextPath).append({
-            type: "events.iterate.com/agent/context-added",
-            payload: {
-              role: "user",
-              actor: { type: "system" },
-              content: `Say this verbatim now: ${text}`,
-              llmRequestPolicy: { behaviour: "trigger-request" },
-            },
+            type: "voice/say",
+            payload: { text },
           });
         },
         async hangUp(reason = "hangup") {
