@@ -9,7 +9,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pretendMind, until } from "./pretend-mind.ts";
+import { until } from "./pretend-mind.ts";
+import { pretendRoomMind } from "./pretend-room.ts";
 import { emailIn, WAITING_LIST_CHANGES } from "../waiting-list.ts";
 
 // emailIn: the one address in free text, or why there is none
@@ -64,11 +65,12 @@ const heard = (): Record<string, any>[] =>
         .map((line) => JSON.parse(line))
     : [];
 try {
-  const mind = pretendMind();
+  const rooms = pretendRoomMind();
+  const mind = rooms.mind;
   const smsSent: unknown[] = [];
   const emailsSent: unknown[] = [];
   const api = {
-    ...mind.itx,
+    ...rooms.itx,
     config: {
       sendSms: async (input: unknown) => void smsSent.push(input),
     },
@@ -78,20 +80,6 @@ try {
         tip: async () => "test",
         readFile: async () => "## Opening\n\n> Hello.\n\nAsk for an email address.",
       }),
-    },
-    cd: (path: string) => {
-      const context = mind.itx.cd(path);
-      return {
-        ...context,
-        append: async (...events: Parameters<typeof context.append>[0][]) => {
-          const result = [];
-          for (const event of events) {
-            await context.append(event);
-            result.push({ ...event, offset: mind.events.length });
-          }
-          return result;
-        },
-      };
     },
   };
   const { default: provide } = await import("../calls-iterate.ts");
@@ -105,8 +93,8 @@ try {
     lineSays({ event: "incoming", callId, number, from: number });
     await until("answered", () => heard().some((event) => event.answer === callId));
     await until("active", () => bridge.status()?.answered);
-    const agent = bridge.status()!.streamPath!;
-    return { relay: agent.replace("/agents", ""), client: agent.split("/").at(-1)! };
+    const room = bridge.status()!.streamPath!;
+    return { room, client: room.split("/").at(-1)! };
   };
   const ended = () => mind.events.filter((e) => e.type === "phone-calls/call-ended");
   const end = async () => {
@@ -115,45 +103,41 @@ try {
     await until("ended", () => ended().length > count);
     return ended().at(-1)!.payload;
   };
-  const answers = (relay: string) =>
-    mind.events.filter(
-      (e) => e.path === relay && e.type === "events.iterate.com/agent/web-message-sent",
-    );
-  const note = async (live: { relay: string; client: string }, words: string) => {
-    const count = answers(live.relay).length;
-    const result = await bridge.salesMessage(live.client, words);
+  const answers = (room: string) =>
+    mind.events.filter((e) => e.path === room && e.type === "voice-openai/commented");
+  const outcomeFacts = () =>
+    mind.events.filter((e) => e.type === "phone-calls/waiting-list-email-outcome");
+  /** The call's voice asks with `words`: the outcome that was recorded, and what it is answered. */
+  const note = async (live: { room: string; client: string }, words: string) => {
+    const count = answers(live.room).length;
+    rooms.ask(live.room, `ask-${String(count + 1)}`, words);
     const answer = await until(
       "handoff answer",
-      () => answers(live.relay).length > count && answers(live.relay).at(-1),
+      () => answers(live.room).length > count && answers(live.room).at(-1),
     );
-    return { result, message: answer.payload.message as string };
+    return {
+      status: outcomeFacts().at(-1)!.payload.status as string,
+      message: answer.payload.text as string,
+    };
   };
-  const spoken = () =>
-    mind.events.filter((e) => e.type === "events.iterate.com/voice-agent/words-given").length;
+  const spoken = () => mind.events.filter((e) => e.type === "voice/say").length;
 
   // one address is noted, a later one replaces it, the fourth change is refused
   const first = await begin("noted", member);
   const spokenBefore = spoken();
   const once = await note(first, "Her address is Ada@Example.com, please add her.");
-  assert.deepEqual(once.result.waitingList, { ok: true, status: "noted" });
-  assert.equal(
-    once.message.split("\n")[0],
-    JSON.stringify({ action: "note-waiting-list-email", ok: true, status: "noted" }),
-  );
+  assert.equal(once.status, "noted");
   assert.match(once.message, /ada@example\.com is noted/);
   assert.match(once.message, /do not say that an email was sent/);
   assert.match(once.message, /\(2 changes left\)/);
+  assert.equal((await note(first, "Actually grace@example.org")).status, "noted");
   assert.equal(
-    (await note(first, "Actually grace@example.org")).result.waitingList.status,
-    "noted",
-  );
-  assert.equal(
-    (await note(first, "ada@example.com and grace@example.org")).result.waitingList.status,
+    (await note(first, "ada@example.com and grace@example.org")).status,
     "several-addresses",
   );
-  assert.equal((await note(first, "Make it sam@example.org")).result.waitingList.status, "noted");
+  assert.equal((await note(first, "Make it sam@example.org")).status, "noted");
   const refused = await note(first, "No, ada@example.com after all");
-  assert.deepEqual(refused.result.waitingList, { ok: false, status: "too-many-changes" });
+  assert.equal(refused.status, "too-many-changes");
   assert.match(refused.message, /no changes left/);
   assert.equal(spoken(), spokenBefore, "the bridge speaks nothing for this action");
   const firstEnded = await end();
@@ -168,7 +152,7 @@ try {
   // words with no address note nothing, and the fact has no waitingList
   const second = await begin("no-address", "447700900002");
   const none = await note(second, "Send me the link by text instead.");
-  assert.deepEqual(none.result.waitingList, { ok: false, status: "no-address" });
+  assert.equal(none.status, "no-address");
   assert.match(none.message, /name@example\.com/);
   await assert.rejects(
     bridge.salesMessage(first.client, "ada@example.com"),
@@ -195,7 +179,7 @@ try {
   assert.equal(smsSent.length, 0);
   assert.equal(emailsSent.length, 0);
   assert.equal(mind.messages.length, 0);
-  assert.ok(!mind.provisioned.some((client) => client.startsWith("phone-sales-")));
+  assert.ok(!rooms.created.some((path) => path.includes("phone-sales-")));
   console.log(
     "PASS: waiting list: emailIn, noted address on call-ended, replacement, change limit, no address, closed or other client, no SMS or email, outcome facts without addresses",
   );

@@ -2,17 +2,16 @@
 //
 //   iterate provide phone-calls/calls.ts --name phoneCalls --mind <address>
 //
-// A copy of whatsapp-calls/calls.ts with a phone line in place of WhatsApp: the same calls, the
-// same voice, the same records, so the two lends can be merged into one core later. OUT: the
-// mind calls `itx.phoneCalls.call({ to, opening, brief, reportTo })` and the person's phone
-// rings, from the mind's number. IN: a person this lend answers (PHONE_CALLS_ALLOWED) rings the
-// number and the call is picked up; anyone else is turned away, to the number's own fallback
-// (voicemail, or nothing). Either way the call is a voice call like any other the mind has, a
-// press on the person's own voice device, `phone-<the other person's digits>`, provisioned once
-// (for a person it answers, when the lend starts) and kept: its relay at `/voice/phone-<digits>`
-// and its agent at `/agents/voice/phone-<digits>`, which keeps every call with that person. The
-// person's words go up as microphone frames and the voice's answer comes back as speaker frames. The voice is on the line BEFORE the phone rings or the call
-// is picked up.
+// Made from whatsapp-calls/calls.ts with a phone line in place of WhatsApp: the same calls and
+// the same records. OUT: the mind calls `itx.phoneCalls.call({ to, opening, brief, reportTo })`
+// and the person's phone rings, from the mind's number. IN: a person this lend answers
+// (PHONE_CALLS_ALLOWED) rings the number and the call is picked up; anyone else is turned away,
+// to the number's own fallback (voicemail, or nothing). Either way the call is a call like any
+// other the mind has: a ROOM (room.ts, the mind's stdlib/media), the context of the caller's own
+// agent, `/agents/voice/phone-<the other person's digits>`, which keeps every call with that
+// person. This line is a phone in the room and the mind's voice AI talks on it; a member who
+// opens the room on a page hears the call, and can talk on it or hang the phone up. The voice is
+// on the call BEFORE the phone rings or the call is picked up.
 //
 // The line is `jeeves-phone serve` (serve.go: the number registered as a SIP phone with Andrews &
 // Arnold), one process kept running, with the calls' audio on its stdin and stdout: the WhatsApp
@@ -34,8 +33,9 @@
 // `itx.whatsappCalls.status()` says one is in progress there, and this lend's own call is kept in
 // kv `calls/busy` while it lasts, for the WhatsApp lend to read (it does not yet).
 //
-// The person's first words reach the agent at once, so a call keeps its agent ready from the moment
-// the voice is on the line, before the phone rings, until it ends (`keepAgentReady`).
+// What the voice cannot answer itself it asks the caller's agent, which is to answer at once: a
+// call keeps its agent ready from the moment the voice is on the call, before the phone rings,
+// until it ends (`keepAgentReady`).
 //
 // Each call's facts land on /integrations/phone-calls: `phone-calls/call-placed` or
 // `call-received`, `call-answered` (with the caller's agent path) and `call-ended` (with what was
@@ -45,8 +45,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { connectVoiceDevice, type VoiceCall, type VoiceDevice } from "@iterate-com/voice/call";
 import { z } from "zod";
+import { openRoom, type RoomMind, type RoomPhone } from "./room.ts";
 import { emailIn, WAITING_LIST_CHANGES, type WaitingListOutcome } from "./waiting-list.ts";
 
 export const description =
@@ -103,7 +103,7 @@ const STRANGER_MAIL_FROM = (process.env.PHONE_CALLS_STRANGER_MAIL_FROM || "").tr
 const MEMBER_WORD = (process.env.PHONE_CALLS_MEMBER_WORD || "").trim();
 // WHICH LINE DOES WHAT is this lend's own rule since 7 December 2026 (before: the mind's
 // `itx.config.routeCall`, which the mind no longer has). A line named in PHONE_CALLS_SALES_LINE is a
-// sales line: an isolated relay per call, whose instructions are the mind's own file, sales-calls.md
+// sales line: a room of its own for each call, with no agent, whose voice is told the mind's own file, sales-calls.md
 // of its config repo, read at each call, with that file's `## Opening` as its first words. Every
 // other line is "default": the caller's own voice agent, a member as themselves and anyone else as
 // an outside person. A call whose route cannot be had is turned away.
@@ -164,16 +164,23 @@ const ANSWER_WITH: Record<string, string> = (() => {
 const RECORDING_NOTICE = (process.env.PHONE_CALLS_RECORDING_NOTICE || "").trim();
 /** Where this lend's call in progress is kept, for the other call lends. */
 const BUSY_KEY = "calls/busy";
+/** The name this lend is provided under (`iterate provide … --name`), which the program is not
+ *  told: the mind reaches it as `itx.<name>`, so a sales room's rule and this lend's mark in kv
+ *  `calls/busy` carry it. */
+const LEND = process.env.PHONE_CALLS_LEND || "phoneCalls";
 
 /** The mind, as `iterate provide` hands it over: the parts this file uses. */
-type Mind = Parameters<typeof connectVoiceDevice>[0] & {
+type Mind = RoomMind & {
   repos: {
     get(path: string): {
       tip(): Promise<string>;
       readFile(path: string, options: { commitOid: string }): Promise<string>;
     };
   };
-  agents: { get(path: string): { message(text: string): Promise<unknown> } };
+  agents: {
+    get(path: string): { message(text: string): Promise<unknown> };
+    create(path: string): Promise<unknown>;
+  };
   kv: {
     get(key: string): Promise<string | null>;
     put(key: string, value: string): Promise<unknown>;
@@ -209,10 +216,10 @@ type CallMetrics = {
   bridge: Record<string, number> | null;
   /** Times the lend's link to the mind was lost mid-call and the call carried over to the new one. */
   linkMoves: number;
+  /** Times the room's code was replaced under the call (a deploy), and the phone joined it again. */
+  roomResets: number;
 };
 
-/** A context of the mind's, as much of it as a voice device uses. */
-type VoiceContext = ReturnType<Parameters<typeof connectVoiceDevice>[0]["cd"]>;
 /** The call's agent, as `keepAgentReady` uses it. */
 type AgentContext = {
   append(event: { type: string; payload: Record<string, never> }): Promise<unknown>;
@@ -241,7 +248,7 @@ type ActiveCall = {
   brief: string | undefined;
   /** How this call is answered (routeFor); "default" for a call the mind placed. */
   mode: "sales" | "default";
-  /** The caller's voice device, as the mind named it; null: `phone-<their digits>`. */
+  /** The last part of the path of the caller's agent; null: `phone-<their digits>`. */
   client: string | null;
   sales: {
     client: string;
@@ -252,13 +259,16 @@ type ActiveCall = {
   } | null;
   untrustedCaller: boolean;
   reportTo: string | undefined;
-  /** The caller's agent, which keeps this call and every one before it; null until the voice is
-   *  connected. */
+  /** The caller's agent, which keeps this call and every one before it, and whose context is the
+   *  call's room; null until the call is in it. */
   agentPath: string | null;
-  /** Every voice call the phone call was carried by, by activation: one, unless the voice was
-   *  reconnected. */
+  /** Every voice session the call had, by the room's name for it: one, unless the voice was
+   *  brought back. */
   activations: string[];
-  voice: VoiceCall | null;
+  /** This line's phone in the call's room. */
+  room: RoomPhone | null;
+  /** How often the voice, or the phone itself, was brought back into the room. */
+  reconnects: number;
   said: string[];
   metrics: CallMetrics;
   over: boolean;
@@ -301,37 +311,38 @@ type BridgeEvent = {
 let itx: Mind | undefined;
 let active: ActiveCall | null = null;
 
-/** Each caller's voice device, provisioned once (`itx.voice.ensureVoiceDevice`) and kept: a press
- *  on it is one append. A refused provisioning is asked again on the next call, or on the next
- *  reconnection for a caller this lend answers (provisionAnswered). */
-const devices = new Map<string, Promise<VoiceDevice<VoiceContext>>>();
-function deviceFor(mind: Mind, client: string): Promise<VoiceDevice<VoiceContext>> {
-  if (client.startsWith("phone-sales-"))
-    throw new Error("A sales client must never provision a general mind agent.");
-  let device = devices.get(client);
-  if (!device) {
-    const connected = connectVoiceDevice(mind, { client });
-    device = connected;
-    devices.set(client, connected);
-    connected.catch(() => {
-      if (devices.get(client) === connected) devices.delete(client);
+/** Each caller's agent, `/agents/voice/phone-<digits>`, started once (`itx.agents.create`, which
+ *  writes nothing for an agent that is there) and kept: its context is the room of every call
+ *  with that person. A refused start is asked again on the next call, or on the next reconnection
+ *  for a caller this lend answers (provisionAnswered). */
+const agents = new Map<string, Promise<unknown>>();
+function agentFor(mind: Mind, path: string): Promise<unknown> {
+  if (path.startsWith("/agents/voice/phone-sales-"))
+    throw new Error("A sales call must never start a general mind agent.");
+  let started = agents.get(path);
+  if (!started) {
+    const asked = mind.agents.create(path);
+    started = asked;
+    agents.set(path, asked);
+    asked.catch(() => {
+      if (agents.get(path) === asked) agents.delete(path);
     });
   }
-  return device;
+  return started;
 }
 const isSales = (current: ActiveCall) => current.direction === "in" && current.mode === "sales";
 const clientFor = (current: ActiveCall) =>
   current.sales?.client ?? current.client ?? `phone-${current.number || "test"}`;
+/** The call's room: the context of the caller's agent. */
+const roomFor = (current: ActiveCall) => `/agents/voice/${clientFor(current)}`;
 
-/** A sales relay has no general agent. Its one action notes an email address on the call, for the
- *  mind's waiting list; the bridge itself sends nothing. */
-async function salesDevice(mind: Mind, current: ActiveCall): Promise<VoiceDevice<VoiceContext>> {
+/** A sales call's room has no agent. Its two rules: the room's code reaches the mind as any
+ *  context's does, and the one message that its voice would send an agent (what it delegates)
+ *  comes to this lend's `salesMessage`, and to nothing else. */
+async function salesRoom(mind: Mind, current: ActiveCall): Promise<void> {
   const sales = current.sales;
   if (!sales) throw new Error("The sales prompt has not been loaded.");
-  const path = `/voice/${sales.client}`;
-  const agentPath = `/agents/voice/${sales.client}`;
-  // the voice app at its tip, as its own ensureVoiceDevice loads a device's relay
-  const voiceTip = await mind.repos.get("/repos/voice").tip();
+  const path = roomFor(current);
   await mind.cd(path).append(
     {
       type: "events.iterate.com/itx/rewrite-rule-configured",
@@ -340,57 +351,11 @@ async function salesDevice(mind: Mind, current: ActiveCall): Promise<VoiceDevice
     {
       type: "events.iterate.com/itx/rewrite-rule-configured",
       payload: {
-        match: ["itx", "agents", ["get", agentPath], "message"],
-        target: ["itx", "phoneCalls", ["salesMessage", sales.client, { "@": true }]],
+        match: ["itx", "agents", ["get", path], "message"],
+        target: ["itx", LEND, ["salesMessage", sales.client, { "@": true }]],
       },
     },
-    {
-      type: "events.iterate.com/itx/subscription-configured",
-      payload: {
-        name: "voice-agent",
-        target: [
-          "itx",
-          "facets",
-          [
-            "get",
-            "voice-agent",
-            {
-              className: "VoiceAgentDurableObject",
-              mainModule: "worker.ts",
-              source: [
-                "itx",
-                ["cd", "/"],
-                "repos",
-                ["get", "/repos/voice"],
-                ["files", { commitOid: voiceTip, forImporter: true }],
-              ],
-              cacheKey: `voice:${voiceTip}`,
-            },
-          ],
-          "processEventBatch",
-        ],
-        consumes: [
-          "*",
-          "events.iterate.com/voice-agent/mic-frame",
-          "events.iterate.com/voice-agent/keepalive",
-        ],
-      },
-    },
-    // the live model's own instructions: the sales prompt
-    {
-      type: "events.iterate.com/voice-agent/device-provisioned",
-      payload: { agentPath, instructions: sales.prompt },
-    },
   );
-  const device = await connectVoiceDevice(
-    {
-      voice: { ensureVoiceDevice: async () => ({ path, agentPath }) },
-      cd: (context) => mind.cd(context),
-    },
-    { client: sales.client },
-  );
-  devices.set(sales.client, Promise.resolve(device));
-  return device;
 }
 
 async function prepareSales(mind: Mind, current: ActiveCall, route: SalesRoute): Promise<void> {
@@ -420,14 +385,13 @@ function waitingListGuidance(outcome: WaitingListOutcome, email: string | null, 
   }
 }
 
-/** Delegation text is data. Its one effect is the email address noted on the active call, which
- *  goes on the call's `call-ended` fact; the mind's own code decides whether to send one email. */
-async function salesMessage(client: string, rawWords: unknown) {
-  const words = SalesWords.parse(rawWords);
+/** What a sales call's voice delegates is told to nobody. The room's rule (salesRoom) brings the
+ *  message that would go to the room's agent here, and this checks only that it is from the call
+ *  in progress: the ask itself is on the room's log, and `salesAsk` answers it. */
+async function salesMessage(client: string, _words?: unknown) {
   const current = active;
-  const mind = itx;
   if (
-    !mind ||
+    !itx ||
     !current ||
     !isSales(current) ||
     !current.sales ||
@@ -435,61 +399,56 @@ async function salesMessage(client: string, rawWords: unknown) {
     current.over
   )
     throw new Error("There is no active sales call.");
-  const relay = mind.cd(`/voice/${current.sales.client}`);
-  const [received] = await relay.append({
-    type: "events.iterate.com/agent/context-added",
-    payload: {
-      role: "user",
-      content: words,
-      llmRequestPolicy: { behaviour: "dont-trigger-request" },
-    },
-  });
-  const waitingList = current.sales.waitingList;
-  const found = emailIn(words);
+  return { told: "nobody: the call's own code answers what its voice asks" };
+}
+
+/** What the voice asks on a sales call is data. Its one effect is the email address noted on the
+ *  call, which goes on the call's `call-ended` fact; the mind's own code decides whether to send
+ *  one email. The voice is answered with what was noted, or why nothing was. */
+async function salesAsk(
+  current: ActiveCall,
+  room: RoomPhone,
+  askId: string,
+  request: string | undefined,
+): Promise<void> {
+  const sales = current.sales;
+  if (!sales || current.over || active !== current) return;
+  const words = SalesWords.safeParse(request ?? "");
+  const found = words.success
+    ? emailIn(words.data)
+    : ({ ok: false, status: "no-address" } as const);
+  const waitingList = sales.waitingList;
   const outcome: WaitingListOutcome = !found.ok
     ? { ok: false, status: found.status }
     : waitingList.notes >= WAITING_LIST_CHANGES
       ? { ok: false, status: "too-many-changes" }
       : { ok: true, status: "noted" };
   if (found.ok && outcome.ok)
-    current.sales.waitingList = { email: found.email, notes: waitingList.notes + 1 };
+    sales.waitingList = { email: found.email, notes: waitingList.notes + 1 };
   // the address stays off this fact: it goes on call-ended only
   await record("waiting-list-email-outcome", {
     callId: current.callId,
-    client,
+    client: sales.client,
     line: current.line.number,
     status: outcome.status,
   });
-  const guidance = waitingListGuidance(
-    outcome,
-    current.sales.waitingList.email,
-    WAITING_LIST_CHANGES - current.sales.waitingList.notes,
+  await room.answer(
+    askId,
+    waitingListGuidance(
+      outcome,
+      sales.waitingList.email,
+      WAITING_LIST_CHANGES - sales.waitingList.notes,
+    ),
   );
-  // Return the handoff's offset before its answer, so the relay can associate the two.
-  setTimeout(() => {
-    if (current.over || active !== current) return;
-    void relay
-      .append({
-        type: "events.iterate.com/agent/web-message-sent",
-        payload: {
-          message: `${JSON.stringify({ action: "note-waiting-list-email", ...outcome })}\n${guidance}`,
-          llmRequestOffset: received!.offset + 1,
-        },
-      })
-      .catch((error: unknown) =>
-        console.error(`phone-calls: sales handoff answer failed: ${String(error)}`),
-      );
-  }, 50);
-  return { offset: received!.offset, waitingList: outcome };
 }
-/** The device of each caller this lend answers is provisioned when the lend starts, not on that
- *  caller's first call: provisioning took about 4 s, which the caller heard as ringing. */
+/** The agent of each caller this lend answers is started when the lend starts, not on that
+ *  caller's first call: the caller would hear the wait as ringing. */
 function provisionAnswered(mind: Mind): void {
   for (const number of new Set([...ALLOWED, ...Object.keys(MEMBERS)])) {
-    const client = `phone-${number}`;
-    if (devices.has(client)) continue;
-    deviceFor(mind, client).catch((error: unknown) =>
-      console.error(`phone-calls: ${client} could not be provisioned: ${String(error)}`),
+    const path = `/agents/voice/phone-${number}`;
+    if (agents.has(path)) continue;
+    agentFor(mind, path).catch((error: unknown) =>
+      console.error(`phone-calls: ${path} could not be started: ${String(error)}`),
     );
   }
 }
@@ -577,9 +536,16 @@ function lineFor(spelled: string): Line | undefined {
   return [...lines.values()].find((line) => line.digits === digits);
 }
 
-/** The voice ended the call itself (its agent hung up, or nobody spoke for a minute): the phone
- *  call ends too. Any other end is the voice's connection failing, and the call gets a new one. */
-const VOICE_ENDED_ON_PURPOSE = /the Agent hung up|no input|idle|phone:/i;
+/** Why a voice session ends when someone on the call ended it (a member who takes the call over
+ *  on a page), or the room ended it with the call. Any other end is the voice failing, and the
+ *  call gets a new one. */
+const VOICE_ENDED_ON_PURPOSE = "requested";
+/** The room's reasons for ending this line's phone on purpose: someone on the call hung it up, or
+ *  it rang too long. Any other end is the room losing the phone, which then joins it again. */
+const PHONE_ENDED_ON_PURPOSE = new Set(["hangup", "ring-timeout"]);
+/** How long a phone that the room lost waits before it joins again: the room first ends the call
+ *  that the phone left, and a phone said before that end would go with it. */
+const ROOM_SETTLES_MS = 1_000;
 const MAX_VOICE_RECONNECTS = 2;
 const VOICE_READY_TIMEOUT_MS = 12_000;
 /** How long a picked-up call may take to be up before it is given up. */
@@ -636,7 +602,7 @@ async function busyElsewhere(mind: Mind): Promise<string | null> {
     const busy = stored
       ? (JSON.parse(stored) as { lend?: string; with?: string; until?: string })
       : null;
-    if (busy && busy.lend !== "phoneCalls" && busy.until && Date.parse(busy.until) > Date.now())
+    if (busy && busy.lend !== LEND && busy.until && Date.parse(busy.until) > Date.now())
       return `a call is in progress on ${String(busy.lend)} (with ${String(busy.with)})`;
   } catch {
     // an unreadable flag blocks nothing
@@ -650,7 +616,7 @@ function markBusy(mind: Mind, current: ActiveCall): void {
     .put(
       BUSY_KEY,
       JSON.stringify({
-        lend: "phoneCalls",
+        lend: LEND,
         with: current.who,
         line: current.line.number,
         direction: current.direction,
@@ -665,7 +631,7 @@ function clearBusy(mind: Mind): void {
   void mind.kv
     .get(BUSY_KEY)
     .then((stored) => {
-      if (stored && (JSON.parse(stored) as { lend?: string }).lend === "phoneCalls")
+      if (stored && (JSON.parse(stored) as { lend?: string }).lend === LEND)
         return mind.kv.delete(BUSY_KEY);
     })
     .catch(() => undefined);
@@ -696,7 +662,8 @@ const newCall = (
   reportTo: undefined,
   agentPath: null,
   activations: [],
-  voice: null,
+  room: null,
+  reconnects: 0,
   said: [],
   metrics: {
     voiceReadyMs: [],
@@ -709,6 +676,7 @@ const newCall = (
     voiceEnds: [],
     bridge: null,
     linkMoves: 0,
+    roomResets: 0,
   },
   over: false,
   placed: null,
@@ -818,7 +786,10 @@ function armGoodbye(current: ActiveCall): void {
   )
     return;
   const grace = current.personSaidBye ? GOODBYE_GRACE_MS : VOICE_GOODBYE_ALONE_MS;
-  const wait = Math.max(0, current.voicePlaysUntil - Date.now()) + grace;
+  // from the last sound on the line either way: a goodbye is on the room's transcript a moment
+  // after it was said, and that moment is part of the quiet
+  const quietFrom = Math.max(current.voicePlaysUntil, current.personHeardAt);
+  const wait = Math.max(0, quietFrom + grace - Date.now());
   current.byeTimer = setTimeout(() => {
     current.byeTimer = null;
     if (current.over || !current.voiceSaidBye || !(current.personSaidBye || alone())) return;
@@ -837,201 +808,250 @@ function soundLevel(pcm: string): number {
   return bytes.length >= 2 ? sum / (bytes.length / 2) : 0;
 }
 
-/** The lend's link to the mind was lost and `iterate provide` reconnected: each caller's device
- *  moves to the new link, the call in progress with it, so it does not go silent. Jeeves's links are
- *  dropped every few minutes (the platform Worker's isolate is shed, 2026-10-07). */
+/** The lend's link to the mind was lost and `iterate provide` reconnected: the call in progress
+ *  reads its room over the new link, from where the old one stopped. Its audio has a connection
+ *  of its own and goes on meanwhile. */
 function carryOver(mind: Mind): void {
   const current = active;
-  if (current?.voice && !current.over) {
-    current.metrics.linkMoves += 1;
-    console.error(
-      `phone-calls: the link was lost mid-call with ${current.who}${named(current.line)}; carrying the call over`,
-    );
-  }
-  for (const [client, device] of devices) {
-    // a call placed meanwhile waits for the move
-    const moved = device.then(async (ready) => {
-      await ready.moveTo(mind);
-      return ready;
-    });
-    devices.set(client, moved);
-    moved.catch((error: unknown) => {
-      if (devices.get(client) === moved) devices.delete(client);
-      if (active && !active.over && active.voice && clientFor(active) === client) {
-        console.error(
-          `phone-calls: the call could not be carried over (${String(error)}); hanging up`,
-        );
-        tell(active.line, { hangup: true });
-      }
-    });
-  }
+  if (!current?.room || current.over) return;
+  current.metrics.linkMoves += 1;
+  console.error(
+    `phone-calls: the link was lost mid-call with ${current.who}${named(current.line)}; carrying the call over`,
+  );
+  current.room.moveTo(mind).catch((error: unknown) => {
+    if (current.over) return;
+    console.error(`phone-calls: the call could not be carried over (${String(error)}); hanging up`);
+    tell(current.line, { hangup: true });
+  });
 }
 
-const addStats = (current: ActiveCall, ended: VoiceCall) => {
+const addStats = (current: ActiveCall, ended: RoomPhone) => {
   current.metrics.micFramesSent += ended.stats.micFramesSent;
   current.metrics.micFramesDropped += ended.stats.micFramesDropped;
-  current.metrics.micFramesFailed += ended.stats.micFramesFailed;
-  current.metrics.speakerChunks += ended.stats.spkChunksReceived;
-  current.metrics.speakerMs += Math.round(ended.stats.spkMsReceived);
+  current.metrics.speakerChunks += ended.stats.speakerChunks;
+  current.metrics.speakerMs += Math.round(ended.stats.speakerMs);
+  current.metrics.roomResets += ended.stats.socketDrops;
+  for (const session of ended.sessions)
+    if (!current.activations.includes(session)) current.activations.push(session);
 };
 
-/** A voice call of the mind's for this phone call, answered once the live model is on the line.
- *  `resumed`: the one before it failed mid-call, and the agent is told what was said. */
-async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): Promise<void> {
+/** A note for the call's agent that starts no turn: its brief before the call, and what happened
+ *  to the voice during it. Over the newest link. */
+const noteForAgent = (mind: Mind, current: ActiveCall, content: string) =>
+  (itx ?? mind).cd(current.agentPath!).append({
+    type: "events.iterate.com/agent/context-added",
+    payload: {
+      role: "user",
+      actor: { type: "user" },
+      content,
+      llmRequestPolicy: { behaviour: "dont-trigger-request" },
+    },
+  });
+
+/** The call's room with this line's phone and the mind's voice in it, answered once the voice is
+ *  on the call. `resumed`: the room lost the phone mid-call, and the phone joins it again. */
+async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): Promise<void> {
   if (isSales(current) && !current.sales)
-    throw new Error("The isolated sales relay is required; no general-agent fallback is allowed.");
-  const pressedAt = Date.now();
-  const device = current.sales
-    ? await (devices.get(current.sales.client) ?? salesDevice(mind, current))
-    : await deviceFor(mind, clientFor(current));
-  current.agentPath = device.agentPath;
+    throw new Error("The isolated sales room is required; no general-agent fallback is allowed.");
+  const path = roomFor(current);
+  current.agentPath = path;
   await current.noted;
-  // the brief goes before the press: the agent reads it before the call's first hand-over. Over
-  // the newest link: the device may have waited for a move to it. ONCE A CALL: a voice that
-  // replaces a failed one brings a short note of what was said, not the brief again (a call
-  // whose voice a deploy cut twice told its agent the brief three times, 8 Dec 2026)
+  // The brief goes before the call: the agent reads it before the voice first asks it anything.
+  // ONCE A CALL: a phone that joins again brings a short note of what was said, not the brief
+  // again (a call whose voice a deploy cut twice told its agent the brief three times, 8 Dec 2026)
   const fromTheTop = resumed && cutInTheOpening(current);
-  if (!isSales(current))
-    await (itx ?? mind).cd(device.agentPath).append({
-      type: "events.iterate.com/agent/context-added",
-      payload: {
-        role: "user",
-        actor: { type: "user" },
-        content: resumed ? resumedNote(current, fromTheTop) : briefFor(current),
-        llmRequestPolicy: { behaviour: "dont-trigger-request" },
-      },
-    });
-  const accepted = Promise.withResolvers<void>();
-  let mine: VoiceCall | null = null;
-  mine = device.call({
-    onSpeakerFrame: (frame) => {
-      if (current.voice !== mine) return;
-      // nobody is listening until the call is answered: what the voice says before is dropped
-      if (current.answeredAt === null) return;
-      if (frame.clearSpeakerBufferBeforeFrame) {
-        tell(current.line, { clear: true });
-        current.voicePlaysUntil = Date.now();
-      }
-      if (frame.pcm) {
-        tell(current.line, { pcm: frame.pcm, ...(frame.lastFrameOfAnswer && { last: true }) });
-        // PCM16 at 16 kHz is 32 bytes a millisecond; base64 carries 3 bytes in every 4 characters
-        const ms = (frame.pcm.replace(/=+$/, "").length * 3) / 4 / 32;
+  // a sales room has its rules before anything else is in it
+  if (current.sales && !resumed) await salesRoom(mind, current);
+  // the agent is told while the phone joins the room: the caller hears either wait as ringing
+  const briefed = current.sales
+    ? Promise.resolve()
+    : agentFor(mind, path).then(() =>
+        noteForAgent(
+          mind,
+          current,
+          resumed ? resumedNote(current, fromTheTop) : `${briefFor(current)} ${ON_THIS_CALL}`,
+        ),
+      );
+  briefed.catch(() => undefined); // awaited below, once the phone is in the room
+  let room: RoomPhone | null = null;
+  const mine = () => room !== null && current.room === room && !current.over;
+  room = await openRoom(itx ?? mind, {
+    path,
+    number: current.who,
+    direction: current.direction,
+    // a call that came in rings in the room until it is picked up; a phone that joins again is
+    // back in it at once
+    ringing: current.direction === "in" || resumed,
+    // said by the room once the person is there to hear it: a caller at once, a person this lend
+    // rang after their own "hello?" (an opening said at once talked over it, 8 Dec 2026)
+    ...(!resumed && current.opening && { opening: current.opening }),
+    hooks: {
+      audio: (pcm, ms) => {
+        // nobody is listening until the call is answered
+        if (!mine() || current.answeredAt === null) return;
+        // the room has paced it, so the line plays each frame as it comes (`last`: no gathering)
+        tell(current.line, { pcm, last: true });
         current.voicePlaysUntil = Math.max(Date.now(), current.voicePlaysUntil) + ms;
         if (current.byeTimer) armGoodbye(current);
-      } else if (frame.lastFrameOfAnswer) tell(current.line, { last: true });
-    },
-    onFact: (fact) => {
-      if (fact.type === "events.iterate.com/voice-agent/conversation-accepted") accepted.resolve();
-      if (fact.type === "events.iterate.com/voice-agent/provider-error-reported")
-        console.error(
-          `phone-calls: the live model reported: ${fact.payload.message.slice(0, 300)}`,
+      },
+      clear: () => {
+        if (!mine()) return;
+        tell(current.line, { clear: true });
+        current.voicePlaysUntil = Date.now();
+      },
+      // the call's last lines come while it ends, and belong to its record
+      said: (by, text) => {
+        // The room cuts a line where someone else starts to speak, and what is left of it can be
+        // a full stop alone. Such a line says nothing: it is no word after a goodbye.
+        if (!/[\p{L}\p{N}]/u.test(text)) return;
+        const now = Date.now();
+        if (by === "voice") {
+          current.said.push(`Voice: ${text}`);
+          current.voiceSaidBye = GOODBYE.test(text);
+          current.spokeAt = now;
+          if (current.voiceSaidBye) current.voiceByeAt = now;
+        } else if (by === "person") {
+          current.said.push(`Person: ${text}`);
+          current.personSaidBye = GOODBYE.test(text);
+          current.spokeAt = current.personSpokeAt = now;
+        } else {
+          // someone else on the call: a member who opened it on a page
+          current.said.push(`${by}: ${text}`);
+          current.spokeAt = now;
+        }
+        if (!current.over) armGoodbye(current);
+      },
+      // a call's agent is asked by the room itself; a sales call has none, and this lend answers
+      ask: (id, request) => {
+        if (!mine() || !current.sales) return;
+        salesAsk(current, room!, id, request).catch((error: unknown) =>
+          console.error(`phone-calls: the sales ask was not answered: ${String(error)}`),
         );
-      if (fact.type === "events.iterate.com/voice-agent/utterance-transcribed") {
-        current.said.push(`Person: ${fact.payload.text}`);
-        current.personSaidBye = GOODBYE.test(fact.payload.text);
-        current.spokeAt = current.personSpokeAt = Date.now();
-        armGoodbye(current);
-      }
-      if (fact.type === "events.iterate.com/voice-agent/answer-transcribed") {
-        current.said.push(`Voice: ${fact.payload.text}`);
-        current.voiceSaidBye = GOODBYE.test(fact.payload.text);
-        current.spokeAt = Date.now();
-        if (current.voiceSaidBye) current.voiceByeAt = Date.now();
-        armGoodbye(current);
-      }
-      if (
-        fact.type !== "events.iterate.com/voice-agent/call-ended" ||
-        current.voice !== mine ||
-        current.over
-      )
-        return;
-      const reason = fact.payload.reason;
-      current.metrics.voiceEnds.push(reason);
-      addStats(current, mine!);
-      current.voice = null;
-      const reconnects = current.activations.length - 1;
-      if (
-        VOICE_ENDED_ON_PURPOSE.test(reason) ||
-        current.answeredAt === null ||
-        reconnects >= MAX_VOICE_RECONNECTS
-      ) {
-        tell(current.line, { hangup: true });
-        return;
-      }
-      console.error(`phone-calls: the voice ended (${reason}); reconnecting it`);
-      // the newest link: the one this voice started on may have been replaced since
-      connectVoice(itx ?? mind, current, true).catch((error: unknown) => {
-        console.error(`phone-calls: the voice could not be reconnected: ${String(error)}`);
-        tell(current.line, { hangup: true });
-      });
+      },
+      rejoined: (ms) => {
+        console.error(
+          `phone-calls: the call's room was reset under the call; the line is on it again after ${String(ms)} ms`,
+        );
+        if (current.over || !room || current.answeredAt === null || ms < RESET_NOTICED_MS) return;
+        apologise(current, room, cutInTheOpening(current));
+      },
+      voiceEnded: (why) => {
+        if (!mine()) return;
+        current.metrics.voiceEnds.push(why);
+        if (why === VOICE_ENDED_ON_PURPOSE) return;
+        if (current.answeredAt === null || current.reconnects >= MAX_VOICE_RECONNECTS) {
+          tell(current.line, { hangup: true });
+          return;
+        }
+        current.reconnects += 1;
+        console.error(`phone-calls: the voice ended (${why}); bringing it back`);
+        const again = cutInTheOpening(current);
+        Promise.resolve()
+          .then(() =>
+            isSales(current) ? undefined : noteForAgent(mind, current, resumedNote(current, again)),
+          )
+          .then(() => bringVoice(current, room!, true, again))
+          .catch((error: unknown) => {
+            console.error(`phone-calls: the voice could not be brought back: ${String(error)}`);
+            tell(current.line, { hangup: true });
+          });
+      },
+      ended: (why) => {
+        if (!mine()) return;
+        if (
+          PHONE_ENDED_ON_PURPOSE.has(why) ||
+          current.answeredAt === null ||
+          current.reconnects >= MAX_VOICE_RECONNECTS
+        ) {
+          console.error(`phone-calls: the call's room ended the phone (${why}); hanging up`);
+          tell(current.line, { hangup: true });
+          return;
+        }
+        current.reconnects += 1;
+        current.metrics.voiceEnds.push(`the room lost the phone: ${why}`);
+        console.error(`phone-calls: the call's room lost the phone (${why}); joining it again`);
+        const lost = room!;
+        addStats(current, lost);
+        current.room = null;
+        // only its reading of the room's log is left to end
+        void lost
+          .end(why)
+          .catch(() => undefined)
+          .then(() => new Promise((resolve) => setTimeout(resolve, ROOM_SETTLES_MS)))
+          .then(() => (current.over ? undefined : connectRoom(itx ?? mind, current, true)))
+          .catch((error: unknown) => {
+            console.error(`phone-calls: the phone could not join again: ${String(error)}`);
+            tell(current.line, { hangup: true });
+          });
+      },
     },
   });
-  current.activations.push(mine.activation);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const ready = await Promise.race([
-    accepted.promise.then(() => true),
-    // a refused press is a voice that cannot come on the line
-    mine.pressed.then(() => new Promise<never>(() => undefined)),
-    new Promise<boolean>(
-      (resolve) => (timer = setTimeout(() => resolve(false), VOICE_READY_TIMEOUT_MS)),
-    ),
-  ]);
-  clearTimeout(timer);
-  if (!ready || current.over) {
-    await mine
-      .hangUp(
-        ready
-          ? "phone: the call ended before the voice was on the line"
-          : "phone: the live model did not come on the line",
-      )
-      .catch(() => undefined);
-    throw new Error(
-      ready
-        ? "The call ended before the voice was on the line."
-        : `The voice did not come on the line within ${String(VOICE_READY_TIMEOUT_MS / 1000)} s.`,
-    );
+  if (current.over) {
+    await room.end("the call ended before the voice was on it").catch(() => undefined);
+    throw new Error("The call ended before the voice was on it.");
   }
-  current.metrics.voiceReadyMs.push(Date.now() - pressedAt);
-  current.voice = mine;
-  // before the phone rings or the call is picked up, and once however often the voice reconnects
+  current.room = room;
+  if (resumed && current.answeredAt !== null) room.answered();
+  await briefed;
+  await bringVoice(current, room, resumed, fromTheTop);
+  // before the phone rings or the call is picked up, and once however often the phone joins again
   if (!resumed && !isSales(current)) void keepAgentReady(current);
-  // the call is up: a failed apology is logged, not a reason to hang up
-  if (resumed)
-    void mine
-      .speak(fromTheTop ? `${LINE_DROPPED} ${current.opening!}` : `${LINE_DROPPED} Where were we?`)
-      .catch((error: unknown) =>
-        console.error(`phone-calls: the apology was not said: ${String(error)}`),
-      );
 }
 
-/** The opening, once the call is answered. On a call this lend PLACED the person speaks first
- *  ("hello?"): the words go to the relay with `waitForPerson` (/repos/voice 8263cc5), and the live
- *  model says them in reply, or into a silence. An opening said at once talked over the person
- *  who picked up (8 Dec 2026). A call that came in is answered by the voice, which speaks first. */
-async function sayOpening(current: ActiveCall, voice: VoiceCall, opening: string): Promise<void> {
-  if (current.direction !== "out" || !itx) return voice.speak(opening);
-  await voice.pressed;
-  await itx.cd(`/voice/${clientFor(current)}`).append({
-    type: "events.iterate.com/voice-agent/words-given",
-    payload: { activation: voice.activation, text: opening, waitForPerson: true },
-  });
+/** The mind's voice on the call, answered once it is there. `resumed`: it replaces one that
+ *  failed, or comes back with the phone, and says so to the person. */
+async function bringVoice(
+  current: ActiveCall,
+  room: RoomPhone,
+  resumed: boolean,
+  fromTheTop: boolean,
+): Promise<void> {
+  const askedAt = Date.now();
+  await room.voice(`${briefFor(current)}\n\n${HOW_IT_ENDS}`, VOICE_READY_TIMEOUT_MS);
+  if (current.over) throw new Error("The call ended before the voice was on it.");
+  current.metrics.voiceReadyMs.push(Date.now() - askedAt);
+  if (resumed) apologise(current, room, fromTheTop);
 }
+
+/** The voice says that the line dropped, and the opening again or "where were we?". The call is
+ *  up: a failed apology is logged, not a reason to hang up. */
+function apologise(current: ActiveCall, room: RoomPhone, fromTheTop: boolean): void {
+  void room
+    .say(fromTheTop ? `${LINE_DROPPED} ${current.opening!}` : `${LINE_DROPPED} Where were we?`)
+    .catch((error: unknown) =>
+      console.error(`phone-calls: the apology was not said: ${String(error)}`),
+    );
+}
+
+/** What the call's agent is told with its brief: how a call in a room goes. */
+const ON_THIS_CALL =
+  "On this call a live voice talks with the person and asks you only what it cannot answer itself: answer each ask in one to three short spoken sentences. Nothing you write ends the call: it ends once goodbyes are said.";
+/** What the voice is told with the brief: the line hangs up after the goodbyes (armGoodbye). */
+const HOW_IT_ENDS = "When the call is done, say goodbye: the line hangs up once goodbyes are said.";
 
 const LINE_DROPPED = "I do apologise, the line dropped for a moment.";
 
-/** The voice failed during the call's opening or before the person answered it: they have heard
- *  at most a part of the opening and said nothing, so "where were we?" asks them what they cannot
- *  know. The replacement says the opening again. */
+/** The call broke in its opening: the voice had not said a whole line yet, or the person has said
+ *  nothing. They have heard at most a part of the opening, so "where were we?" asks them what
+ *  they cannot know: the opening is said again. */
 const cutInTheOpening = (current: ActiveCall): boolean =>
-  Boolean(current.opening) && !current.said.some((line) => line.startsWith("Person: "));
+  Boolean(current.opening) &&
+  !(
+    current.said.some((line) => line.startsWith("Voice: ")) &&
+    current.said.some((line) => line.startsWith("Person: "))
+  );
 
-/** What the caller's agent is told when a voice replaces one that failed mid-call: its context
- *  holds the call's brief already. */
+/** A room that was away for this long was noticed by the person: the voice apologises. */
+const RESET_NOTICED_MS = 2_000;
+
+/** What the caller's agent is told when a voice replaces one that failed mid-call, or comes back
+ *  with a phone that the room lost: its context holds the call's brief already. */
 const resumedNote = (current: ActiveCall, fromTheTop: boolean): string =>
   `[the same call, still going] The voice connection failed during this call and was replaced: the person is still on the line, and your brief for this call holds as it was. ${fromTheTop ? "It failed before the person had said anything, so the voice apologises and says your opening again." : "The voice apologises and asks where you were."} What was said so far:\n${current.said.join("\n") || "(nothing yet)"}`;
 
-/** What the caller's agent is told before a call's press. Its history holds the earlier calls
- *  with the same person, so the brief says it is for the call that starts now. */
+/** What the caller's agent is told before a call, and the call's voice with it. The agent's
+ *  history holds the earlier calls with the same person, so the brief says it is for the call
+ *  that starts now. */
 function briefFor(current: ActiveCall): string {
   if (current.sales) return current.sales.prompt;
   const outside = current.direction === "out" && !current.test && !isMember(current.number);
@@ -1053,8 +1073,8 @@ function briefFor(current: ActiveCall): string {
     .join(" ");
 }
 
-/** The phone call is over: its voice call ends, its end is recorded, and whoever asked for the
- *  report is told. Once per call. */
+/** The phone call is over: its phone leaves the room, its end is recorded, and whoever asked for
+ *  the report is told. Once per call. */
 async function finished(current: ActiveCall, reason: string, answered: boolean): Promise<void> {
   if (current.over) return;
   current.over = true;
@@ -1065,10 +1085,10 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
   if (itx) clearBusy(itx);
   current.placed?.reject(new Error(`The call could not be placed (${reason}).`));
   const seconds = current.answeredAt ? Math.round((Date.now() - current.answeredAt) / 1000) : 0;
-  if (current.voice) {
-    const last = current.voice;
-    current.voice = null;
-    await last.hangUp(`phone: the call ended (${reason})`).catch(() => undefined);
+  if (current.room) {
+    const last = current.room;
+    current.room = null;
+    await last.end(reason).catch(() => undefined);
     addStats(current, last);
   }
   const transcript = current.said.join("\n");
@@ -1095,6 +1115,16 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
     transcript,
     metrics: current.metrics,
   });
+  // THE CALLER'S AGENT KEEPS EVERY CALL with that person. The voice asks it only what it cannot
+  // answer itself, so what was said reaches it here, once the call is over, and starts no turn.
+  if (!current.sales && current.agentPath && answered && itx)
+    await noteForAgent(
+      itx,
+      current,
+      `[the call ended after ${String(seconds)} s: ${reason}] What was said:\n${transcript || "(nothing was transcribed)"}`,
+    ).catch((error: unknown) =>
+      console.error(`phone-calls: the agent was not told what was said: ${String(error)}`),
+    );
   // A STRANGER'S MESSAGE: a fact on the log and, with STRANGER_MAIL_TO and _FROM, one mail from the mind
   if (
     !isSales(current) &&
@@ -1127,11 +1157,6 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
         .catch((error: unknown) =>
           console.error(`phone-calls: the stranger's message was not mailed: ${String(error)}`),
         );
-  }
-  if (current.sales) {
-    const device = devices.get(current.sales.client);
-    devices.delete(current.sales.client);
-    if (device) (await device).close();
   }
   if (current.reportTo && itx)
     await itx.agents
@@ -1194,7 +1219,7 @@ async function keepAgentReady(current: ActiveCall): Promise<void> {
   }
 }
 
-/** Ring `input.to`. The voice is connected FIRST, and only then does the phone ring. Answers once
+/** Ring `input.to`. The voice is on the call FIRST, and only then does the phone ring. Answers once
  *  the phone is ringing; the rest is recorded on LOG_PATH and, with `reportTo`, told to that agent. */
 async function call(input: CallInput): Promise<Placed> {
   const mind = itx;
@@ -1237,7 +1262,7 @@ async function call(input: CallInput): Promise<Placed> {
   active = current;
   markBusy(mind, current);
   try {
-    await connectVoice(mind, current, false);
+    await connectRoom(mind, current, false);
   } catch (error) {
     await finished(
       current,
@@ -1257,9 +1282,9 @@ async function call(input: CallInput): Promise<Placed> {
   return await current.placed.promise;
 }
 
-/** Someone is ringing the number. A caller this lend answers gets a voice call of the mind's
- *  first, and is picked up once the live model is on the line; anyone else is turned away, to the
- *  number's own fallback. */
+/** Someone is ringing the number. A caller this lend answers gets a call of the mind's first,
+ *  and is picked up once the voice is on it; anyone else is turned away, to the number's own
+ *  fallback. */
 async function incoming(line: Line, event: BridgeEvent): Promise<void> {
   const mind = itx;
   const callId = event.callId ?? "";
@@ -1326,7 +1351,7 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
     ...(current.sales && { mode: "sales", promptCommit: current.sales.commitOid }),
   });
   try {
-    await connectVoice(mind, current, false);
+    await connectRoom(mind, current, false);
   } catch (error) {
     tell(line, { reject: callId });
     await finished(
@@ -1349,7 +1374,7 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
   const current = active?.line === line ? active : null;
   if (event.event === "mic") {
     if (!event.pcm || !current) return;
-    current.voice?.sendMicFrame(event.pcm);
+    current.room?.mic(event.pcm);
     if (soundLevel(event.pcm) > PERSON_SOUND_LEVEL)
       current.spokeAt = current.personHeardAt = Date.now();
     return;
@@ -1383,6 +1408,12 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
     });
     current.placed?.resolve({ callId: current.callId, ringing: true, streamPath });
     current.placed = null;
+    // the room shows the phone ringing, and takes its socket while it rings
+    current.room?.ringing().catch((error: unknown) => {
+      if (current.over) return;
+      console.error(`phone-calls: the call's room did not take the line (${String(error)})`);
+      tell(line, { hangup: true });
+    });
     return;
   }
   if (event.event === "failed") {
@@ -1406,11 +1437,8 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
     });
     // ready by the time the opening ends, and the person answers it
     if (!isSales(current)) void askAgentToGetReady(current);
-    // the voice is already on the line: it speaks first
-    if (current.opening && current.voice)
-      void sayOpening(current, current.voice, current.opening).catch((error: unknown) =>
-        console.error(`phone-calls: the opening was not said: ${String(error)}`),
-      );
+    // the voice is already on the call: the room hears the line from here, and says the opening
+    current.room?.answered();
     return;
   }
   if (event.event === "ended") {

@@ -1,0 +1,179 @@
+// room-regression.ts — a call on a default line is a phone in the caller's room (room.ts): what
+// the line and the room say to each other, someone on the call hanging the phone up, and a voice
+// or a phone that is lost mid-call coming back. Over the pretend bridge and a pretend room.
+import assert from "node:assert/strict";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { until } from "./pretend-mind.ts";
+import { pretendRoomMind } from "./pretend-room.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "phone-room-"));
+const passwords = join(dir, "passwords");
+mkdirSync(passwords);
+const line = "447700900010";
+const member = "447700900001";
+writeFileSync(join(passwords, line), "fake\n");
+Object.assign(process.env, {
+  PHONE_CALLS_BIN: join(import.meta.dirname, "fake-bridge.mjs"),
+  FAKE_BRIDGE_CONTROL: join(dir, "control-{line}.jsonl"),
+  FAKE_BRIDGE_LOG: join(dir, "log-{line}.jsonl"),
+  PHONE_SIP_NUMBERS: `+${line}`,
+  PHONE_SIP_PASSWORD_DIR: passwords,
+  PHONE_CALLS_MEMBERS: JSON.stringify({ [member]: "Sam" }),
+  PHONE_CALLS_ANSWER_WITH: JSON.stringify({ [member]: "Hello Sam." }),
+});
+const lineSays = (event: Record<string, unknown>) =>
+  appendFileSync(join(dir, `control-${line}.jsonl`), `${JSON.stringify(event)}\n`);
+const heard = (): Record<string, any>[] => {
+  const path = join(dir, `log-${line}.jsonl`);
+  return existsSync(path)
+    ? readFileSync(path, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((said) => JSON.parse(said))
+    : [];
+};
+const samples = (...bytes: number[]) => Buffer.from(bytes).toString("base64");
+const moment = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+try {
+  const rooms = pretendRoomMind();
+  const mind = rooms.mind;
+  const { default: provide } = await import("../calls-iterate.ts");
+  const bridge = await provide({ itx: rooms.itx as never });
+  await until("registered", () => bridge.lines().every((each) => each.ready));
+  const room = `/agents/voice/phone-${member}`;
+  const on = (type: string) => mind.events.filter((e) => e.path === room && e.type === type);
+  const phones = (state: string) =>
+    on("call/phone-changed").filter((e) => e.payload.state === state);
+  const ended = () => mind.events.filter((e) => e.type === "phone-calls/call-ended");
+  const end = async () => {
+    const count = ended().length;
+    bridge.hangup();
+    await until("call ended", () => ended().length > count);
+    for (const wait of mind.waits) wait.answer();
+  };
+
+  // A CALL COMES IN. The phone rings in the caller's room with its opening, the voice is asked
+  // for with the call's brief, and the line is picked up once the voice is on the call.
+  lineSays({ event: "incoming", callId: "in-1", number: member });
+  await until("picked up", () => heard().some((e) => e.answer === "in-1"));
+  const phone = phones("ringing")[0]!.payload;
+  assert.deepEqual(
+    [phone.direction, phone.number, phone.opening],
+    ["in", `+${member}`, "Hello Sam."],
+  );
+  const asked = on("voice/session-requested")[0]!.payload;
+  assert.equal(asked.facet, "voice-openai");
+  assert.match(asked.instructions, /rang this mind's phone number/);
+  assert.deepEqual(rooms.created, [room], "the caller's agent is started once");
+  await until("the call is up", () => bridge.status()?.answered);
+  const socket = rooms.sockets().at(-1)!;
+  const start = await until("the stream starts", () =>
+    socket.sent.find((m) => m.event === "start"),
+  );
+  assert.deepEqual(start.start.media_format, { encoding: "L16", sample_rate: 16000, channels: 1 });
+  assert.equal(on("voice/say").length, 0, "the opening is the room's to say");
+
+  // The person's audio goes to the room and the room's to the line, each 16-bit sample in the
+  // other's byte order; the line plays it as it comes, and drops it when the room takes it back.
+  lineSays({ event: "mic", pcm: samples(1, 2, 3, 4) });
+  const up = await until("the room hears the line", () =>
+    socket.sent.find((m) => m.event === "media"),
+  );
+  assert.equal(up.media.payload, samples(2, 1, 4, 3));
+  socket.says({ event: "media", media: { payload: samples(5, 6, 7, 8) } });
+  socket.says({ event: "clear" });
+  await until("the line clears", () => heard().some((e) => e.clear));
+  assert.deepEqual(
+    heard().find((e) => e.pcm),
+    { pcm: samples(6, 5, 8, 7), last: true },
+  );
+
+  // SOMEONE ON THE CALL HANGS THE PHONE UP (a member, on the call's page): the line hangs up,
+  // and what was said is the call's record.
+  rooms.said(room, { actor: `phone:${String(phone.leg)}`, name: `+${member}` }, "Is anyone there?");
+  rooms.said(room, { actor: "agent:voice-openai", name: "voice-openai" }, "Yes, hello.", true);
+  mind.say(room, [
+    { type: "call/phone-changed", payload: { leg: phone.leg, state: "ended", why: "hangup" } },
+  ]);
+  await until("the line hangs up", () => ended().length === 1);
+  for (const wait of mind.waits) wait.answer();
+  assert.equal(ended()[0]!.payload.transcript, "Person: Is anyone there?\nVoice: Yes, hello.");
+  assert.equal(ended()[0]!.payload.streamPath, room);
+
+  // A VOICE THAT FAILS MID-CALL is brought back and apologises. Nobody had said anything, so it
+  // says the opening again. A voice that someone on the call ended stays ended, and the call up.
+  lineSays({ event: "incoming", callId: "in-2", number: member });
+  await until("the second call is up", () => {
+    const status = bridge.status();
+    return status?.callId === "in-2" && status.answered;
+  });
+  rooms.endVoice(room, "the provider closed the session");
+  await until("the voice is asked for again", () => on("voice/session-requested").length === 3);
+  const apology = await until("it apologises", () => on("voice/say")[0]);
+  assert.equal(apology.payload.text, "I do apologise, the line dropped for a moment. Hello Sam.");
+  rooms.endVoice(room, "requested");
+  await moment(150);
+  assert.equal(on("voice/session-requested").length, 3);
+  assert.equal(bridge.status()?.callId, "in-2");
+
+  // THE ROOM LOSES THE PHONE (its socket closed and the room ended it): the phone joins again
+  // with no opening, its stream starts at once, and the voice comes back with it.
+  const lost = phones("ringing").at(-1)!.payload.leg;
+  mind.say(room, [
+    { type: "call/phone-changed", payload: { leg: lost, state: "ended", why: "closed (1006)" } },
+  ]);
+  const again = await until("the phone joins again", () => {
+    const last = phones("ringing").at(-1)!.payload;
+    return last.leg !== lost && last;
+  });
+  assert.equal(again.opening, undefined);
+  await until("its stream starts", () =>
+    rooms
+      .sockets()
+      .at(-1)!
+      .sent.some((m) => m.event === "start"),
+  );
+  assert.ok(rooms.sockets().at(-1) !== rooms.sockets().at(-2));
+  await until("the voice apologises again", () => on("voice/say").length === 2);
+  // the agent has each call's brief once, and a short note each time something came back
+  const notes = on("events.iterate.com/agent/context-added").map((e) => String(e.payload.content));
+  assert.equal(notes.filter((note) => note.startsWith("[call brief")).length, 2);
+  assert.equal(notes.filter((note) => note.startsWith("[the same call")).length, 2);
+  await end();
+  assert.deepEqual(ended()[1]!.payload.activations, ["oai-2", "oai-3", "oai-4"]);
+
+  // A CALL THE MIND PLACES. The phone is dialing in the room, with its opening, until the line
+  // rings; the room says the opening once the person has said their hello.
+  const placed = await bridge.call({ to: `+${member}`, opening: "Hello Sam, a word." });
+  assert.equal(placed.streamPath, room);
+  await until("it rings in the room", () =>
+    phones("ringing").some((e) => e.payload.direction === "out"),
+  );
+  assert.equal(phones("dialing")[0]!.payload.opening, "Hello Sam, a word.");
+  await until("its stream starts", () =>
+    rooms
+      .sockets()
+      .at(-1)!
+      .sent.some((m) => m.event === "start"),
+  );
+  assert.equal(on("voice/say").length, 2);
+  await end();
+
+  console.log(
+    "PASS: a call in a room: ringing with its opening, the voice with the brief, audio both ways, hung up from the call, a failed voice and a lost phone come back, a placed call dials then rings",
+  );
+  process.exit(0);
+} catch (error) {
+  console.error(error);
+  process.exit(1);
+}

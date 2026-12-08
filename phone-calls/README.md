@@ -134,6 +134,20 @@ leaves a `phone-calls/waiting-list-email-outcome` fact, without the address. The
 and no email; the mind's own code reads `call-ended` and decides whether to send one waiting-list
 email. `itx.phoneCalls.salesPolicy()` describes it.
 
+**`calls-iterate.ts` carries a call in a room.** In that copy a call is a call of the mind's
+stdlib/media, and needs no voice app: the room is the context of the caller's agent (`streamPath`),
+this line is a phone in it (`room.ts`: `itx.stdlib.phoneLeg`, `call/phone-changed` and a socket for
+the audio), and the mind's voice AI talks on it. A member who opens the room on a page hears the
+call, can talk on it and can hang the phone up. The voice is told the call's brief and answers by
+itself; what it cannot answer it asks the caller's agent, which is told everything that was said
+once the call is over. The room says the opening: at once to a caller, and to a person the lend
+rang once they have said their hello. A voice that fails mid-call and a phone that the room loses
+(its socket closed) come back, twice at most, with an apology. When the room's code is replaced
+under a call (a deploy of the mind's stdlib), the same phone joins it again, and the voice
+apologises if that took two seconds or more: `call-ended` counts these as `metrics.roomResets`.
+`PHONE_CALLS_LEND` names the lend when it is provided under another name than `phoneCalls`: a
+sales room's rule and the mark in kv `calls/busy` carry that name.
+
 One call at a time, WhatsApp's included: a call is not placed or picked up while
 `itx.whatsappCalls.status()` has one, and this lend keeps its own in kv `calls/busy`.
 
