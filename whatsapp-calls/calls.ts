@@ -32,7 +32,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { connectVoiceDevice, type VoiceCall, type VoiceDevice } from "@iterate-com/voice/call";
+import {
+  connectVoiceDevice,
+  type VoiceCall,
+  type VoiceDevice,
+} from "../phone-calls/stdlib-media-voice.ts";
 
 export const description =
   "WhatsApp voice calls both ways on the agents' own number, lent from a computer. call({ to, opening, brief, reportTo }) rings the person on WhatsApp and connects them to a voice agent that says `opening` and knows `brief`; a call from a known number to the agents' number is answered the same way; hangup(), status(). Call __describe() first.";

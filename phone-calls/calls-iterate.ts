@@ -45,7 +45,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { connectVoiceDevice, type VoiceCall, type VoiceDevice } from "@iterate-com/voice/call";
+import { connectVoiceDevice, type VoiceCall, type VoiceDevice } from "./stdlib-media-voice.ts";
 import { z } from "zod";
 import { emailIn, WAITING_LIST_CHANGES, type WaitingListOutcome } from "./waiting-list.ts";
 
@@ -382,13 +382,10 @@ async function salesDevice(mind: Mind, current: ActiveCall): Promise<VoiceDevice
       payload: { agentPath, instructions: sales.prompt },
     },
   );
-  const device = await connectVoiceDevice(
-    {
-      voice: { ensureVoiceDevice: async () => ({ path, agentPath }) },
-      cd: (context) => mind.cd(context),
-    },
-    { client: sales.client },
-  );
+  const device = await connectVoiceDevice(mind, {
+    client: sales.client,
+    contextPath: agentPath,
+  });
   devices.set(sales.client, Promise.resolve(device));
   return device;
 }
