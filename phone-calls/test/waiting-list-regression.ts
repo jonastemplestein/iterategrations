@@ -32,10 +32,11 @@ assert.deepEqual(emailIn("I spell it: g r a c e dot hopper at mail dot example d
   ok: true,
   email: "grace.hopper@mail.example.co.uk",
 });
-// said aloud, an address is read only where its beginning is plain: this may be `hopper@`
+// said aloud, an address is sure only where its beginning is plain: this may be `hopper@`
 assert.deepEqual(emailIn("It's grace hopper at example dot com."), {
   ok: false,
   status: "no-address",
+  heardAs: "gracehopper@example.com",
 });
 assert.deepEqual(emailIn("We looked at the house, and I saw it at example dot com."), {
   ok: false,
@@ -183,27 +184,35 @@ try {
   assert.equal(secondEnded.mode, "sales");
   assert.ok(!("waitingList" in secondEnded));
 
-  // A live voice hands over the caller's words as it heard them: an address as it is said aloud
-  // is noted, and a yes notes the address that the voice has just read back, whatever was heard
-  // in the caller's own words.
+  // A live voice hands over the caller's words as it heard them. An address as it is said aloud
+  // is noted. A yes is to the address that the voice read back last, whatever was heard in the
+  // caller's own words. A read-back that the caller spoke over, or a name of two words, is only
+  // heard: the voice is given it to read back one character at a time, and a yes to that notes it.
   const third = await begin("said-aloud", "447700900003");
+  const voice = { actor: "agent:voice-openai", name: "voice-openai" };
   const aloud = await note(
     third,
     "It is for my family. My email address is ada at example dot com.",
   );
   assert.equal(aloud.status, "noted");
   assert.match(aloud.message, /ada@example\.com is noted/);
-  rooms.said(
-    third.room,
-    { actor: "agent:voice-openai", name: "voice-openai" },
-    "Thanks. So that's g r a c e at example dot org. Is that right?",
-    true,
-  );
-  const yes = await note(third, "Yes, that's right, race at example dot org. Thank you.");
+  rooms.said(third.room, voice, "Let me read that back. S, A,", true);
+  rooms.said(third.room, { actor: "member:1", name: "Sam" }, "Sam is one word.");
+  rooms.said(third.room, voice, ", M, at example dot org. Is that right?", true);
+  const spokenOver = await note(third, "Yes.");
+  assert.equal(spokenOver.status, "unsure", "never `m@example.org`");
+  assert.ok(spokenOver.message.includes('"That is s, a, m, at example dot org. Is that right?"'));
+  rooms.said(third.room, voice, "Thanks. So that's grace hopper at example dot org?", true);
+  const unsure = await note(third, "Yes, that's right.");
+  assert.equal(unsure.status, "unsure");
+  const dictated = "That is g, r, a, c, e, h, o, p, p, e, r, at example dot org. Is that right?";
+  assert.ok(unsure.message.includes(`"${dictated}"`), unsure.message);
+  rooms.said(third.room, voice, dictated, true);
+  const yes = await note(third, "Yes, that's right, race hopper at example dot org. Thank you.");
   assert.equal(yes.status, "noted");
-  assert.match(yes.message, /grace@example\.org is noted/);
+  assert.match(yes.message, /gracehopper@example\.org is noted/);
   assert.equal((await note(third, "No, that is not right.")).status, "no-address");
-  assert.deepEqual((await end()).waitingList, { email: "grace@example.org" });
+  assert.deepEqual((await end()).waitingList, { email: "gracehopper@example.org" });
 
   // the outcome facts hold no address; nothing was texted or mailed
   const outcomes = mind.events.filter((e) => e.type === "phone-calls/waiting-list-email-outcome");
@@ -217,6 +226,8 @@ try {
       "too-many-changes",
       "no-address",
       "noted",
+      "unsure",
+      "unsure",
       "noted",
       "no-address",
     ],

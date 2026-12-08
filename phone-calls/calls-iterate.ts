@@ -50,6 +50,8 @@ import { openRoom, type RoomMind, type RoomPhone } from "./room.ts";
 import {
   confirms,
   emailIn,
+  readBack,
+  spelledOut,
   WAITING_LIST_CHANGES,
   type WaitingListOutcome,
 } from "./waiting-list.ts";
@@ -274,6 +276,8 @@ type ActiveCall = {
     commitOid: string;
     /** The address noted for the mind's waiting list, and how many times this call noted one. */
     waitingList: { email: string | null; notes: number };
+    /** How many lines of the call's transcript there were when the voice last asked. */
+    asked: number;
   } | null;
   untrustedCaller: boolean;
   reportTo: string | undefined;
@@ -384,14 +388,22 @@ async function prepareSales(mind: Mind, current: ActiveCall, route: SalesRoute):
     prompt: route.instructions,
     commitOid,
     waitingList: { email: null, notes: 0 },
+    asked: 0,
   };
   current.opening = route.opening;
   current.brief = route.instructions;
 }
 
 /** What the voice model is told after a delegation, by its outcome. */
-function waitingListGuidance(outcome: WaitingListOutcome, email: string | null, left: number) {
+function waitingListGuidance(
+  outcome: WaitingListOutcome,
+  email: string | null,
+  left: number,
+  heardAs?: string,
+) {
   switch (outcome.status) {
+    case "unsure":
+      return `Not noted yet: the address was heard as ${String(heardAs)}, and that may be wrong. Say to the caller, exactly: "That is ${spelledOut(String(heardAs))}. Is that right?" Delegate once they say yes. If they correct it, read the corrected address back in the same way, one character at a time. Until an address is noted, do not say that they are on the waiting list. No other action is permitted.`;
     case "noted":
       return `The address ${String(email)} is noted for the waiting list. One email goes to it after this call ends; nothing was sent yet, so do not say that an email was sent. Read the address back once so the caller can correct it. To correct it, read the right address back to them with the part before the "at" spelled out letter by letter, and delegate once they say that it is right (${String(left)} changes left). No other action is permitted.`;
     case "no-address":
@@ -438,16 +450,20 @@ async function salesAsk(
   const words = SalesWords.safeParse(request ?? "");
   const said = words.success ? words.data : "";
   // A live voice hands over the caller's own words. A yes is to the address that the voice read
-  // back last, which is the address as the voice understood it; anything else may hold the
-  // address itself, as the caller said it.
-  const readBack = confirms(said) ? emailIn(lastReadBack(current)) : null;
-  const found = readBack?.ok ? readBack : emailIn(said);
-  const source = readBack?.ok ? "the voice's read-back" : "the caller's words";
+  // back since it last asked, which is the address as the voice understood it; anything else may
+  // hold the address itself, as the caller said it.
+  const read = confirms(said) ? readBack(voiceStretches(current.said.slice(sales.asked))) : null;
+  sales.asked = current.said.length;
+  const theirs = emailIn(said);
+  const found = read?.sure ? ({ ok: true, email: read.address } as const) : theirs;
+  const source = read?.sure ? "the voice's read-back" : "the caller's words";
+  // an address that was heard, but not plainly: the voice reads it back one character at a time
+  const heardAs = found.ok ? undefined : (read?.address ?? found.heardAs);
   const waitingList = sales.waitingList;
   // the address that is noted already, said or confirmed once more, is no change
   const again = found.ok && found.email === waitingList.email;
   const outcome: WaitingListOutcome = !found.ok
-    ? { ok: false, status: found.status }
+    ? { ok: false, status: heardAs && found.status === "no-address" ? "unsure" : found.status }
     : !again && waitingList.notes >= WAITING_LIST_CHANGES
       ? { ok: false, status: "too-many-changes" }
       : { ok: true, status: "noted" };
@@ -467,21 +483,19 @@ async function salesAsk(
       outcome,
       sales.waitingList.email,
       WAITING_LIST_CHANGES - sales.waitingList.notes,
+      heardAs,
     ),
   );
 }
-/** What the voice said last, whole: the room cuts a line where the caller speaks over it, so the
- *  lines since the caller's words before are one. */
-function lastReadBack(current: ActiveCall): string {
-  const lines = current.said;
-  let end = lines.length;
-  while (end > 0 && !lines[end - 1]!.startsWith("Voice: ")) end -= 1;
-  let start = end;
-  while (start > 0 && lines[start - 1]!.startsWith("Voice: ")) start -= 1;
-  return lines
-    .slice(start, end)
-    .map((line) => line.slice("Voice: ".length))
-    .join(" ");
+/** What the voice said in `lines` of a call's transcript, in stretches that nobody spoke over. */
+function voiceStretches(lines: string[]): string[] {
+  const stretches: string[] = [];
+  let open = false;
+  for (const line of lines) {
+    open = line.startsWith("Voice: ") && (open || stretches.push("") > 0);
+    if (open) stretches[stretches.length - 1] += ` ${line.slice("Voice: ".length)}`;
+  }
+  return stretches;
 }
 
 /** The agent of each caller this lend answers is started when the lend starts, not on that
