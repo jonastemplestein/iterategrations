@@ -873,7 +873,7 @@ const addStats = (current: ActiveCall, ended: VoiceCall) => {
 };
 
 /** A voice call of the mind's for this phone call, answered once the live model is on the line.
- *  `resumed`: the one before it failed mid-call, and this one is told what was said. */
+ *  `resumed`: the one before it failed mid-call, and the agent is told what was said. */
 async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): Promise<void> {
   if (isSales(current) && !current.sales)
     throw new Error("The isolated sales relay is required; no general-agent fallback is allowed.");
@@ -884,14 +884,17 @@ async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): 
   current.agentPath = device.agentPath;
   await current.noted;
   // the brief goes before the press: the agent reads it before the call's first hand-over. Over
-  // the newest link: the device may have waited for a move to it
+  // the newest link: the device may have waited for a move to it. ONCE A CALL: a voice that
+  // replaces a failed one brings a short note of what was said, not the brief again (a call
+  // whose voice a deploy cut twice told its agent the brief three times, 8 Dec 2026)
+  const fromTheTop = resumed && cutInTheOpening(current);
   if (!isSales(current))
     await (itx ?? mind).cd(device.agentPath).append({
       type: "events.iterate.com/agent/context-added",
       payload: {
         role: "user",
         actor: { type: "user" },
-        content: briefFor(current, resumed),
+        content: resumed ? resumedNote(current, fromTheTop) : briefFor(current),
         llmRequestPolicy: { behaviour: "dont-trigger-request" },
       },
     });
@@ -992,15 +995,28 @@ async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): 
   // the call is up: a failed apology is logged, not a reason to hang up
   if (resumed)
     void mine
-      .speak("I do apologise, the line dropped for a moment. Where were we?")
+      .speak(fromTheTop ? `${LINE_DROPPED} ${current.opening!}` : `${LINE_DROPPED} Where were we?`)
       .catch((error: unknown) =>
         console.error(`phone-calls: the apology was not said: ${String(error)}`),
       );
 }
 
+const LINE_DROPPED = "I do apologise, the line dropped for a moment.";
+
+/** The voice failed during the call's opening or before the person answered it: they have heard
+ *  at most a part of the opening and said nothing, so "where were we?" asks them what they cannot
+ *  know. The replacement says the opening again. */
+const cutInTheOpening = (current: ActiveCall): boolean =>
+  Boolean(current.opening) && !current.said.some((line) => line.startsWith("Person: "));
+
+/** What the caller's agent is told when a voice replaces one that failed mid-call: its context
+ *  holds the call's brief already. */
+const resumedNote = (current: ActiveCall, fromTheTop: boolean): string =>
+  `[the same call, still going] The voice connection failed during this call and was replaced: the person is still on the line, and your brief for this call holds as it was. ${fromTheTop ? "It failed before the person had said anything, so the voice apologises and says your opening again." : "The voice apologises and asks where you were."} What was said so far:\n${current.said.join("\n") || "(nothing yet)"}`;
+
 /** What the caller's agent is told before a call's press. Its history holds the earlier calls
  *  with the same person, so the brief says it is for the call that starts now. */
-function briefFor(current: ActiveCall, resumed: boolean): string {
+function briefFor(current: ActiveCall): string {
   if (current.sales) return current.sales.prompt;
   const outside = current.direction === "out" && !current.test && !isMember(current.number);
   return [
@@ -1016,9 +1032,6 @@ function briefFor(current: ActiveCall, resumed: boolean): string {
     lines.size > 1 ? `The call is on your number ${current.line.number}.` : "",
     outside ? "" : UNVERIFIED,
     current.brief ?? "",
-    resumed
-      ? `The voice connection failed during this call and you are its replacement: the person is still on the line. What was said so far:\n${current.said.join("\n") || "(nothing yet)"}`
-      : "",
   ]
     .filter(Boolean)
     .join(" ");
