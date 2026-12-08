@@ -1001,6 +1001,19 @@ async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): 
       );
 }
 
+/** The opening, once the call is answered. On a call this lend PLACED the person speaks first
+ *  ("hello?"): the words go to the relay with `waitForPerson` (/repos/voice 8263cc5), and the live
+ *  model says them in reply, or into a silence. An opening said at once talked over the person
+ *  who picked up (8 Dec 2026). A call that came in is answered by the voice, which speaks first. */
+async function sayOpening(current: ActiveCall, voice: VoiceCall, opening: string): Promise<void> {
+  if (current.direction !== "out" || !itx) return voice.speak(opening);
+  await voice.pressed;
+  await itx.cd(`/voice/${clientFor(current)}`).append({
+    type: "events.iterate.com/voice-agent/words-given",
+    payload: { activation: voice.activation, text: opening, waitForPerson: true },
+  });
+}
+
 const LINE_DROPPED = "I do apologise, the line dropped for a moment.";
 
 /** The voice failed during the call's opening or before the person answered it: they have heard
@@ -1388,11 +1401,9 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
     if (!isSales(current)) void askAgentToGetReady(current);
     // the voice is already on the line: it speaks first
     if (current.opening && current.voice)
-      void current.voice
-        .speak(current.opening)
-        .catch((error: unknown) =>
-          console.error(`phone-calls: the opening was not said: ${String(error)}`),
-        );
+      void sayOpening(current, current.voice, current.opening).catch((error: unknown) =>
+        console.error(`phone-calls: the opening was not said: ${String(error)}`),
+      );
     return;
   }
   if (event.event === "ended") {
