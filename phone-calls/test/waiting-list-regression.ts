@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "./pretend-mind.ts";
 import { pretendRoomMind } from "./pretend-room.ts";
-import { emailIn, WAITING_LIST_CHANGES } from "../waiting-list.ts";
+import { emailIn, readBack, WAITING_LIST_CHANGES } from "../waiting-list.ts";
 
 // emailIn: the one address in free text, or why there is none
 assert.deepEqual(emailIn("Put me down as ada@example.com, thanks."), {
@@ -54,6 +54,18 @@ const long = `${"a".repeat(300 - "@example.com".length)}@example.com`;
 assert.equal(long.length, 300);
 assert.deepEqual(emailIn(`My address is ${long}`), { ok: false, status: "no-address" });
 assert.equal(WAITING_LIST_CHANGES, 3);
+// a read-back that goes on after the caller spoke over its spelling is only heard
+assert.equal(
+  readBack(["Let me read that back. S, A,", "Sorry, M, at example dot org."])?.sure,
+  false,
+);
+assert.deepEqual(
+  readBack(["Let me read that back. S, A,", "Sorry: s, a, m, at example dot org."]),
+  {
+    address: "sam@example.org",
+    sure: true,
+  },
+);
 
 const dir = mkdtempSync(join(tmpdir(), "waiting-list-"));
 const sales = "447700900011",

@@ -154,12 +154,14 @@ export function emailIn(
 /** The address that a voice read back last, from what it said in stretches that nobody spoke over
  *  (oldest first). It is sure only when one stretch holds it whole, from a plain beginning. A
  *  read-back that the caller spoke over is only heard, as it reads with the stretches before it:
- *  the voice may have gone on where it was, or have started again. */
+ *  the voice may have gone on where it was. So is one that follows letters at the end of the
+ *  stretch before, unless it starts with them: then the voice started the spelling again. */
 export function readBack(stretches: string[]): { address: string; sure: boolean } | null {
   for (let last = stretches.length - 1; last >= 0; last--) {
     const own = addressesIn(stretches[last]!).at(-1);
     if (!own) continue;
-    if (own.sure) return own;
+    const left = wordsOf(stretches[last - 1] ?? "").at(-1);
+    if (own.sure && (!left?.spelled || own.address.startsWith(left.text))) return own;
     const whole = addressesIn(stretches.slice(0, last + 1).join(" ")).at(-1);
     return { address: (whole ?? own).address, sure: false };
   }
