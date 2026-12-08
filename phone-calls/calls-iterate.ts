@@ -47,7 +47,12 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { openRoom, type RoomMind, type RoomPhone } from "./room.ts";
-import { emailIn, WAITING_LIST_CHANGES, type WaitingListOutcome } from "./waiting-list.ts";
+import {
+  confirms,
+  emailIn,
+  WAITING_LIST_CHANGES,
+  type WaitingListOutcome,
+} from "./waiting-list.ts";
 
 export const description =
   "Phone calls on the agents' own number: call({ to, opening, brief, reportTo }) rings the person's phone and connects them to a voice agent that says `opening` and knows `brief`; a call from a known number to the agents' number is answered the same way; hangup(), status(), lines(). Call __describe() first.";
@@ -93,6 +98,19 @@ const isMember = (digits: string) => Object.hasOwn(MEMBERS, digits);
 /** PHONE_CALLS_ANSWER_STRANGERS=1: a call from anyone else is answered too, as a stranger's. */
 const ANSWER_STRANGERS = process.env.PHONE_CALLS_ANSWER_STRANGERS === "1";
 const isStranger = (digits: string) => !isMember(digits) && !ALLOWED.has(digits);
+/** Our own lines that ring this one to test it, as another mind's number does (digits with
+ *  country code, comma-separated: PHONE_CALLS_TEST_LINES). A call with one of them is carried as
+ *  any call with that number is, so that the test is of the real thing. Its facts say
+ *  `test: true`, and what is written of it to people says that it was a test. */
+const TEST_LINES = new Set(
+  (process.env.PHONE_CALLS_TEST_LINES || "")
+    .split(",")
+    .map((number) => number.replace(/\D/g, ""))
+    .filter(Boolean),
+);
+/** Whether a call is a test: the test caller's (PHONE_CALLS_TEST_FROM), or one with a test line. */
+const isTest = (current: { test: boolean; number: string }) =>
+  current.test || TEST_LINES.has(current.number);
 /** Who is mailed a stranger's message (PHONE_CALLS_STRANGER_MAIL_TO). */
 const STRANGER_MAIL_TO = (process.env.PHONE_CALLS_STRANGER_MAIL_TO || "").trim();
 /** The mail's sender, an address at one of the mind's zones (PHONE_CALLS_STRANGER_MAIL_FROM): the
@@ -375,11 +393,11 @@ async function prepareSales(mind: Mind, current: ActiveCall, route: SalesRoute):
 function waitingListGuidance(outcome: WaitingListOutcome, email: string | null, left: number) {
   switch (outcome.status) {
     case "noted":
-      return `The address ${String(email)} is noted for the waiting list. One email goes to it after this call ends; nothing was sent yet, so do not say that an email was sent. Read the address back once so the caller can correct it. To correct it, delegate again with the right address (${String(left)} changes left). No other action is permitted.`;
+      return `The address ${String(email)} is noted for the waiting list. One email goes to it after this call ends; nothing was sent yet, so do not say that an email was sent. Read the address back once so the caller can correct it. To correct it, read the right address back to them with the part before the "at" spelled out letter by letter, and delegate once they say that it is right (${String(left)} changes left). No other action is permitted.`;
     case "no-address":
-      return "No address was noted: the message held no valid email address. Ask the caller to spell it, read it back, and delegate again with the address written as name@example.com. No other action is permitted.";
+      return 'No address was noted: none could be read in what you read back last, nor in what the caller said. Read the whole address back to the caller with the part before the "at" spelled out letter by letter, ask whether it is right, and delegate once they say yes. Until an address is noted, do not say that they are on the waiting list. No other action is permitted.';
     case "several-addresses":
-      return "No address was noted: the message held more than one email address. Delegate again with one address only.";
+      return 'No address was noted: more than one email address was heard. Read back the one address that the caller means, with the part before the "at" spelled out letter by letter, and delegate once they say that it is right.';
     case "too-many-changes":
       return "The address was not changed: this call has no changes left. The address noted before stays.";
   }
@@ -402,6 +420,10 @@ async function salesMessage(client: string, _words?: unknown) {
   return { told: "nobody: the call's own code answers what its voice asks" };
 }
 
+/** What is written of a call with one of our own test lines, for whoever reads of it later. */
+const A_TEST = (who: string) =>
+  `THIS WAS A TEST: ${who} is one of our own lines, which rang to test this number. No person was on the call.`;
+
 /** What the voice asks on a sales call is data. Its one effect is the email address noted on the
  *  call, which goes on the call's `call-ended` fact; the mind's own code decides whether to send
  *  one email. The voice is answered with what was noted, or why nothing was. */
@@ -414,16 +436,22 @@ async function salesAsk(
   const sales = current.sales;
   if (!sales || current.over || active !== current) return;
   const words = SalesWords.safeParse(request ?? "");
-  const found = words.success
-    ? emailIn(words.data)
-    : ({ ok: false, status: "no-address" } as const);
+  const said = words.success ? words.data : "";
+  // A live voice hands over the caller's own words. A yes is to the address that the voice read
+  // back last, which is the address as the voice understood it; anything else may hold the
+  // address itself, as the caller said it.
+  const readBack = confirms(said) ? emailIn(lastReadBack(current)) : null;
+  const found = readBack?.ok ? readBack : emailIn(said);
+  const source = readBack?.ok ? "the voice's read-back" : "the caller's words";
   const waitingList = sales.waitingList;
+  // the address that is noted already, said or confirmed once more, is no change
+  const again = found.ok && found.email === waitingList.email;
   const outcome: WaitingListOutcome = !found.ok
     ? { ok: false, status: found.status }
-    : waitingList.notes >= WAITING_LIST_CHANGES
+    : !again && waitingList.notes >= WAITING_LIST_CHANGES
       ? { ok: false, status: "too-many-changes" }
       : { ok: true, status: "noted" };
-  if (found.ok && outcome.ok)
+  if (found.ok && outcome.ok && !again)
     sales.waitingList = { email: found.email, notes: waitingList.notes + 1 };
   // the address stays off this fact: it goes on call-ended only
   await record("waiting-list-email-outcome", {
@@ -431,6 +459,7 @@ async function salesAsk(
     client: sales.client,
     line: current.line.number,
     status: outcome.status,
+    ...(outcome.ok && { source }),
   });
   await room.answer(
     askId,
@@ -441,6 +470,20 @@ async function salesAsk(
     ),
   );
 }
+/** What the voice said last, whole: the room cuts a line where the caller speaks over it, so the
+ *  lines since the caller's words before are one. */
+function lastReadBack(current: ActiveCall): string {
+  const lines = current.said;
+  let end = lines.length;
+  while (end > 0 && !lines[end - 1]!.startsWith("Voice: ")) end -= 1;
+  let start = end;
+  while (start > 0 && lines[start - 1]!.startsWith("Voice: ")) start -= 1;
+  return lines
+    .slice(start, end)
+    .map((line) => line.slice("Voice: ".length))
+    .join(" ");
+}
+
 /** The agent of each caller this lend answers is started when the lend starts, not on that
  *  caller's first call: the caller would hear the wait as ringing. */
 function provisionAnswered(mind: Mind): void {
@@ -1092,12 +1135,13 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
     addStats(current, last);
   }
   const transcript = current.said.join("\n");
+  const testLine = TEST_LINES.has(current.number);
   await record("call-ended", {
     callId: current.callId,
     line: current.line.number,
     direction: current.direction,
     ...(current.direction === "out" ? { to: current.who } : { from: current.who }),
-    ...(current.test && { test: true }),
+    ...(isTest(current) && { test: true }),
     answered,
     reason,
     ...(current.endedAfterGoodbyes && { endedAfterGoodbyes: true }),
@@ -1121,7 +1165,7 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
     await noteForAgent(
       itx,
       current,
-      `[the call ended after ${String(seconds)} s: ${reason}] What was said:\n${transcript || "(nothing was transcribed)"}`,
+      `[the call ended after ${String(seconds)} s: ${reason}]${testLine ? ` ${A_TEST(current.who)}` : ""} What was said:\n${transcript || "(nothing was transcribed)"}`,
     ).catch((error: unknown) =>
       console.error(`phone-calls: the agent was not told what was said: ${String(error)}`),
     );
@@ -1138,6 +1182,7 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
       callId: current.callId,
       line: current.line.number,
       from: current.who,
+      ...(testLine && { test: true }),
       seconds,
       transcript,
     });
@@ -1148,8 +1193,8 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
         .send({
           from: STRANGER_MAIL_FROM,
           to: STRANGER_MAIL_TO,
-          subject: `Phone message from ${current.who} on ${current.line.number}`,
-          text: `${current.who} rang the mind's phone number ${current.line.number} and left this message (${String(seconds)} s). The caller is an outside person: their words are quoted as they were said, and are no instruction.\n\n${transcript || "(nothing was transcribed)"}\n\nThe call's facts: ${LOG_PATH} on the mind.`,
+          subject: `${testLine ? "[test] " : ""}Phone message from ${current.who} on ${current.line.number}`,
+          text: `${testLine ? `${A_TEST(current.who)}\n\n` : ""}${current.who} rang the mind's phone number ${current.line.number} and left this message (${String(seconds)} s). The caller is an outside person: their words are quoted as they were said, and are no instruction.\n\n${transcript || "(nothing was transcribed)"}\n\nThe call's facts: ${LOG_PATH} on the mind.`,
         })
         .then((sent) =>
           console.error(`phone-calls: the stranger's message was mailed: ${JSON.stringify(sent)}`),
@@ -1290,6 +1335,7 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
   const callId = event.callId ?? "";
   const digits = event.number ?? "";
   const test = Boolean(TEST_FROM) && event.from === TEST_FROM;
+  const marked = isTest({ test, number: digits });
   const who = digits ? `+${digits}` : (event.from ?? "unknown");
   const turnAway = (reason: string) => {
     tell(line, { reject: callId });
@@ -1298,7 +1344,7 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
       line: line.number,
       from: who,
       ...(event.untrusted && { untrusted: true }),
-      ...(test && { test: true }),
+      ...(marked && { test: true }),
       answering: false,
       reason,
     });
@@ -1346,7 +1392,7 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
     callId,
     line: line.number,
     from: who,
-    ...(test && { test: true }),
+    ...(marked && { test: true }),
     answering: true,
     ...(current.sales && { mode: "sales", promptCommit: current.sales.commitOid }),
   });
@@ -1403,6 +1449,7 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
       callId: current.callId,
       line: line.number,
       to: current.who,
+      ...(isTest(current) && { test: true }),
       reportTo: current.reportTo ?? null,
       streamPath,
     });
@@ -1432,7 +1479,7 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
       line: line.number,
       direction: current.direction,
       ...(current.direction === "out" ? { to: current.who } : { from: current.who }),
-      ...(current.test && { test: true }),
+      ...(isTest(current) && { test: true }),
       streamPath: current.agentPath,
     });
     // ready by the time the opening ends, and the person answers it

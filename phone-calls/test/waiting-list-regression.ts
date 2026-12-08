@@ -23,7 +23,24 @@ assert.deepEqual(emailIn("It is Ada.Lovelace+List@Example.COM"), {
   email: "ada.lovelace+list@example.com",
 });
 assert.deepEqual(emailIn("I will tell you my address later."), { ok: false, status: "no-address" });
-assert.deepEqual(emailIn("ada at example dot com"), { ok: false, status: "no-address" });
+// an address as it is said aloud, which is all that a live voice hands over
+assert.deepEqual(emailIn("My address is ada at example dot com."), {
+  ok: true,
+  email: "ada@example.com",
+});
+assert.deepEqual(emailIn("I spell it: g r a c e dot hopper at mail dot example dot co dot uk"), {
+  ok: true,
+  email: "grace.hopper@mail.example.co.uk",
+});
+// said aloud, an address is read only where its beginning is plain: this may be `hopper@`
+assert.deepEqual(emailIn("It's grace hopper at example dot com."), {
+  ok: false,
+  status: "no-address",
+});
+assert.deepEqual(emailIn("We looked at the house, and I saw it at example dot com."), {
+  ok: false,
+  status: "no-address",
+});
 assert.deepEqual(emailIn("ada@example.com or grace@example.org"), {
   ok: false,
   status: "several-addresses",
@@ -153,7 +170,7 @@ try {
   const second = await begin("no-address", "447700900002");
   const none = await note(second, "Send me the link by text instead.");
   assert.equal(none.status, "no-address");
-  assert.match(none.message, /name@example\.com/);
+  assert.match(none.message, /spelled out letter by letter/);
   await assert.rejects(
     bridge.salesMessage(first.client, "ada@example.com"),
     /no active sales call/,
@@ -166,14 +183,57 @@ try {
   assert.equal(secondEnded.mode, "sales");
   assert.ok(!("waitingList" in secondEnded));
 
+  // A live voice hands over the caller's words as it heard them: an address as it is said aloud
+  // is noted, and a yes notes the address that the voice has just read back, whatever was heard
+  // in the caller's own words.
+  const third = await begin("said-aloud", "447700900003");
+  const aloud = await note(
+    third,
+    "It is for my family. My email address is ada at example dot com.",
+  );
+  assert.equal(aloud.status, "noted");
+  assert.match(aloud.message, /ada@example\.com is noted/);
+  rooms.said(
+    third.room,
+    { actor: "agent:voice-openai", name: "voice-openai" },
+    "Thanks. So that's g r a c e at example dot org. Is that right?",
+    true,
+  );
+  const yes = await note(third, "Yes, that's right, race at example dot org. Thank you.");
+  assert.equal(yes.status, "noted");
+  assert.match(yes.message, /grace@example\.org is noted/);
+  assert.equal((await note(third, "No, that is not right.")).status, "no-address");
+  assert.deepEqual((await end()).waitingList, { email: "grace@example.org" });
+
   // the outcome facts hold no address; nothing was texted or mailed
   const outcomes = mind.events.filter((e) => e.type === "phone-calls/waiting-list-email-outcome");
   assert.deepEqual(
     outcomes.map((e) => e.payload.status),
-    ["noted", "noted", "several-addresses", "noted", "too-many-changes", "no-address"],
+    [
+      "noted",
+      "noted",
+      "several-addresses",
+      "noted",
+      "too-many-changes",
+      "no-address",
+      "noted",
+      "noted",
+      "no-address",
+    ],
+  );
+  assert.deepEqual(
+    outcomes.filter((e) => e.payload.status === "noted").map((e) => e.payload.source),
+    [
+      "the caller's words",
+      "the caller's words",
+      "the caller's words",
+      "the caller's words",
+      "the voice's read-back",
+    ],
   );
   for (const outcome of outcomes) {
-    assert.deepEqual(Object.keys(outcome.payload).sort(), ["callId", "client", "line", "status"]);
+    const { source: _source, ...rest } = outcome.payload;
+    assert.deepEqual(Object.keys(rest).sort(), ["callId", "client", "line", "status"]);
     assert.doesNotMatch(JSON.stringify(outcome.payload), /@/);
   }
   assert.equal(smsSent.length, 0);

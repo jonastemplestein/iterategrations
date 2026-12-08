@@ -127,9 +127,12 @@ A note for a caller's next call is kv `phone-calls/answer/<digits>` (else WhatsA
 payloads (`metrics.bridge` counts 20 ms frames), each with `line`: the lend's number the call is on.
 
 **A sales line** (`calls-iterate.ts`, a line named in `PHONE_CALLS_SALES_LINE`; its instructions are `sales-calls.md` of the mind's config repo) has no
-general agent. Its voice can only delegate free text, which the lend treats as data. The one effect
-of that text: the lend notes one email address for the call (at most 3 changes, the last one
-stands) and puts it on the call's `call-ended` fact as `waitingList.email`. Each delegation also
+general agent. Its voice can only delegate what the caller said, which the lend treats as data. The
+one effect of those words: the lend notes one email address for the call (at most 3 changes, the
+last one stands) and puts it on the call's `call-ended` fact as `waitingList.email`. When the
+caller says yes, it is the address that the voice has just read back to them; otherwise it is the
+address in the caller's own words. An address is read as it is written, or as it is said aloud
+where its beginning is plain ("my email is sam at example dot com", `waiting-list.ts`). Each delegation also
 leaves a `phone-calls/waiting-list-email-outcome` fact, without the address. The lend sends no SMS
 and no email; the mind's own code reads `call-ended` and decides whether to send one waiting-list
 email. `itx.phoneCalls.salesPolicy()` describes it.
@@ -166,6 +169,13 @@ say -o hello.wav --data-format=LEI16@8000 "Hello Jeeves, this is a test call, pl
 `back.wav` is what the voice said. The test call is recorded with `test: true`, its context is
 `/agents/voice/phone-test/…`, and it reports to nobody. Andrews & Arnold's own codes test a
 placed call for free: `{"call":"*105"}` on `serve`'s stdin rings the speaking clock.
+
+**A test of the real thing rings from one of your own lines** (`calls-iterate.ts`): another mind's
+number, or any line of yours that no person answers. Name them in `PHONE_CALLS_TEST_LINES` (digits
+with country code, comma-separated, as in `+447700900003`). A call with one of them is carried as
+any call with that number is: a stranger's brief, the stranger's message and its mail. Its facts
+say `test: true`, the mail's subject starts with `[test]`, and the mail and the note for the
+caller's agent say first that no person was on the call.
 
 ```sh
 pnpm test        # calls.ts over a pretend jeeves-phone and a pretend mind

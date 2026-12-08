@@ -20,6 +20,8 @@ const passwords = join(dir, "passwords");
 mkdirSync(passwords);
 const line = "447700900010";
 const member = "447700900001";
+const stranger = "447700900002";
+const testLine = "447700900003";
 writeFileSync(join(passwords, line), "fake\n");
 Object.assign(process.env, {
   PHONE_CALLS_BIN: join(import.meta.dirname, "fake-bridge.mjs"),
@@ -29,6 +31,10 @@ Object.assign(process.env, {
   PHONE_SIP_PASSWORD_DIR: passwords,
   PHONE_CALLS_MEMBERS: JSON.stringify({ [member]: "Sam" }),
   PHONE_CALLS_ANSWER_WITH: JSON.stringify({ [member]: "Hello Sam." }),
+  PHONE_CALLS_ANSWER_STRANGERS: "1",
+  PHONE_CALLS_STRANGER_MAIL_TO: "grace@example.org",
+  PHONE_CALLS_STRANGER_MAIL_FROM: "phone@example.com",
+  PHONE_CALLS_TEST_LINES: `+${testLine}`,
 });
 const lineSays = (event: Record<string, unknown>) =>
   appendFileSync(join(dir, `control-${line}.jsonl`), `${JSON.stringify(event)}\n`);
@@ -47,8 +53,13 @@ const moment = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 try {
   const rooms = pretendRoomMind();
   const mind = rooms.mind;
+  const mails: Record<string, string>[] = [];
+  const api = {
+    ...rooms.itx,
+    email: { send: async (mail: Record<string, string>) => void mails.push(mail) },
+  };
   const { default: provide } = await import("../calls-iterate.ts");
-  const bridge = await provide({ itx: rooms.itx as never });
+  const bridge = await provide({ itx: api as never });
   await until("registered", () => bridge.lines().every((each) => each.ready));
   const room = `/agents/voice/phone-${member}`;
   const on = (type: string) => mind.events.filter((e) => e.path === room && e.type === type);
@@ -169,8 +180,38 @@ try {
   assert.equal(on("voice/say").length, 2);
   await end();
 
+  // A STRANGER'S MESSAGE is one fact and one mail for the call. A call from one of our own test
+  // lines is carried the same way, and its facts and its mail say that it was a test.
+  const facts = (type: string, from: string) =>
+    mind.events.filter((e) => e.type === `phone-calls/${type}` && e.payload.from === `+${from}`);
+  for (const caller of [stranger, testLine]) {
+    lineSays({ event: "incoming", callId: `in-${caller}`, number: caller });
+    await until("the stranger's call is up", () => bridge.status()?.answered);
+    await end();
+    await until("the message is mailed", () => mails.some((mail) => mail.subject.includes(caller)));
+  }
+  assert.deepEqual(
+    mails.map((mail) => mail.subject),
+    [
+      `Phone message from +${stranger} on +${line}`,
+      `[test] Phone message from +${testLine} on +${line}`,
+    ],
+  );
+  assert.match(mails[1]!.text, /^THIS WAS A TEST: /);
+  assert.doesNotMatch(mails[0]!.text, /TEST/);
+  for (const type of ["call-received", "call-answered", "call-ended", "stranger-message"]) {
+    assert.deepEqual(
+      [
+        facts(type, stranger).map((e) => e.payload.test),
+        facts(type, testLine).map((e) => e.payload.test),
+      ],
+      [[undefined], [true]],
+      type,
+    );
+  }
+
   console.log(
-    "PASS: a call in a room: ringing with its opening, the voice with the brief, audio both ways, hung up from the call, a failed voice and a lost phone come back, a placed call dials then rings",
+    "PASS: a call in a room: ringing with its opening, the voice with the brief, audio both ways, hung up from the call, a failed voice and a lost phone come back, a placed call dials then rings, a stranger's message is one mail and a test line's says so",
   );
   process.exit(0);
 } catch (error) {
