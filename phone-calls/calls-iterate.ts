@@ -307,19 +307,7 @@ function deviceFor(mind: Mind, client: string): Promise<VoiceDevice<VoiceContext
     throw new Error("A sales client must never provision a general mind agent.");
   let device = devices.get(client);
   if (!device) {
-    // a number that is no member's: the voice app gives its live model the outside person's rules
-    const connected = connectVoiceDevice(
-      isMember(client.slice("phone-".length))
-        ? mind
-        : {
-            voice: {
-              ensureVoiceDevice: (options) =>
-                mind.voice.ensureVoiceDevice({ ...options, outside: true } as never),
-            },
-            cd: (context) => mind.cd(context),
-          },
-      { client },
-    );
+    const connected = connectVoiceDevice(mind, { client });
     device = connected;
     devices.set(client, connected);
     connected.catch(() => {
@@ -385,10 +373,10 @@ async function salesDevice(mind: Mind, current: ActiveCall): Promise<VoiceDevice
         ],
       },
     },
-    // the live model's own instructions: the sales prompt, for an outside person
+    // the live model's own instructions: the sales prompt
     {
       type: "events.iterate.com/voice-agent/device-provisioned",
-      payload: { agentPath, outside: true, instructions: sales.prompt },
+      payload: { agentPath, instructions: sales.prompt },
     },
   );
   const device = await connectVoiceDevice(
