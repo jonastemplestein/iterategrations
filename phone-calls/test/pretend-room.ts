@@ -4,7 +4,6 @@
 // is asked for and ends with the phone, and the sockets that phones open (a pretend WebSocket in
 // place of the global one).
 import { pretendMind } from "./pretend-mind.ts";
-import { VOICE_FACET } from "../room.ts";
 
 type Listener = ((event: { data?: string; code?: number }) => void) | null;
 
@@ -56,19 +55,14 @@ export function pretendRoomMind() {
   PretendSocket.refuse = false;
   /** The agents that were started, by path. */
   const created: string[] = [];
-  /** The voice session on each room, while it is live. */
-  const sessions = new Map<string, string>();
+  /** The voice session on each room, while it is live, and the voice AI that it is of. */
+  const sessions = new Map<string, { session: string; facet: unknown }>();
   let asked = 0;
   const endSession = (path: string, why: string) => {
-    const session = sessions.get(path);
-    if (!session) return;
+    const live = sessions.get(path);
+    if (!live) return;
     sessions.delete(path);
-    mind.say(path, [
-      {
-        type: "voice/session-changed",
-        payload: { facet: VOICE_FACET, session, phase: "ended", why },
-      },
-    ]);
+    mind.say(path, [{ type: "voice/session-changed", payload: { ...live, phase: "ended", why } }]);
   };
   const itx = {
     ...mind.itx,
@@ -98,7 +92,7 @@ export function pretendRoomMind() {
               const session = `oai-${String(++asked)}`;
               const facet = event.payload.facet;
               setTimeout(() => {
-                sessions.set(path, session);
+                sessions.set(path, { session, facet });
                 mind.say(path, [
                   {
                     type: "voice/session-changed",
@@ -129,7 +123,7 @@ export function pretendRoomMind() {
           type: "voice/ask-changed",
           payload: {
             id,
-            session: sessions.get(path),
+            session: sessions.get(path)?.session,
             status: "open",
             ...(request !== undefined && { request }),
           },

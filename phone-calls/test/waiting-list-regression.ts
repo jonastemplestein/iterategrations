@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "./pretend-mind.ts";
 import { pretendRoomMind } from "./pretend-room.ts";
-import { VOICE_ANSWER, VOICE_FACET } from "../room.ts";
+import { VOICES } from "../room.ts";
 import { emailIn, readBack, WAITING_LIST_CHANGES } from "../waiting-list.ts";
 
 // emailIn: the one address in free text, or why there is none
@@ -135,7 +135,7 @@ try {
     return ended().at(-1)!.payload;
   };
   const answers = (room: string) =>
-    mind.events.filter((e) => e.path === room && e.type === VOICE_ANSWER);
+    mind.events.filter((e) => e.path === room && e.type === VOICES["voice-gemini"].answer);
   const outcomeFacts = () =>
     mind.events.filter((e) => e.type === "phone-calls/waiting-list-email-outcome");
   /** The call's voice asks with `words`: the outcome that was recorded, and what it is answered. */
@@ -180,11 +180,12 @@ try {
     /no active sales call/,
   );
 
-  // words with no address note nothing, and the fact has no waitingList
+  // words with no address are for the caller's page: they note nothing, and the fact has no
+  // waitingList
   const second = await begin("no-address", "447700900002");
-  const none = await note(second, "Send me the link by text instead.");
-  assert.equal(none.status, "no-address");
-  assert.match(none.message, /spelled out letter by letter/);
+  rooms.ask(second.room, "ask-page", "Send me the link by text instead.");
+  const passedOn = await until("passed on", () => answers(second.room)[0]);
+  assert.match(passedOn.payload.text, /^Passed on/);
   await assert.rejects(
     bridge.salesMessage(first.client, "ada@example.com"),
     /no active sales call/,
@@ -202,7 +203,7 @@ try {
   // caller's own words. A read-back that the caller spoke over, or a name of two words, is only
   // heard: the voice is given it to read back one character at a time, and a yes to that notes it.
   const third = await begin("said-aloud", "447700900003");
-  const voice = { actor: `agent:${VOICE_FACET}`, name: VOICE_FACET };
+  const voice = { actor: "agent:voice-gemini", name: "voice-gemini" };
   const aloud = await note(
     third,
     "It is for my family. My email address is ada at example dot com.",
@@ -224,7 +225,6 @@ try {
   const yes = await note(third, "Yes, that's right, race hopper at example dot org. Thank you.");
   assert.equal(yes.status, "noted");
   assert.match(yes.message, /gracehopper@example\.org is noted/);
-  assert.equal((await note(third, "No, that is not right.")).status, "no-address");
   assert.deepEqual((await end()).waitingList, { email: "gracehopper@example.org" });
 
   // the outcome facts hold no address; nothing was texted or mailed
@@ -237,12 +237,10 @@ try {
       "several-addresses",
       "noted",
       "too-many-changes",
-      "no-address",
       "noted",
       "unsure",
       "unsure",
       "noted",
-      "no-address",
     ],
   );
   assert.deepEqual(

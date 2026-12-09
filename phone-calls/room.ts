@@ -28,9 +28,13 @@
 // (`clear`). So what comes from the socket is played as it comes.
 import { randomUUID } from "node:crypto";
 
-/** The voice AI of a phone call, and the fact that answers what it asks (stdlib media/voices). */
-export const VOICE_FACET = "voice-gemini";
-export const VOICE_ANSWER = "voice-gemini/answered";
+/** The voice AIs that a phone call can have (stdlib media/voices), each with the fact that answers
+ *  what it asks. */
+export const VOICES = {
+  "voice-gemini": { answer: "voice-gemini/answered" },
+  "voice-openai": { answer: "voice-openai/commented" },
+} as const;
+export type Voice = keyof typeof VOICES;
 
 const PHONE_CHANGED = "call/phone-changed";
 const SAID = "call/said";
@@ -157,11 +161,14 @@ export async function openRoom(
     number: string;
     direction: "in" | "out";
     ringing: boolean;
+    /** The voice AI on the call. */
+    voice: Voice;
     opening?: string;
     hooks: RoomHooks;
   },
 ): Promise<RoomPhone> {
   const { path, number, direction, hooks } = options;
+  const voiceAi = options.voice;
   const leg = `line-${randomUUID().slice(0, 12)}`;
   const streamId = `stream-${leg}`;
   const sessions: string[] = [];
@@ -322,7 +329,7 @@ export async function openRoom(
       );
       return;
     }
-    if (type === SESSION_CHANGED && payload.facet === VOICE_FACET) {
+    if (type === SESSION_CHANGED && payload.facet === voiceAi) {
       const session = typeof payload.session === "string" ? payload.session : "";
       if (!session || ended.has(session)) return;
       if (payload.phase === "connecting") waiting?.began.add(session);
@@ -413,7 +420,7 @@ export async function openRoom(
       try {
         await link.cd(path).append({
           type: SESSION_REQUESTED,
-          payload: { facet: VOICE_FACET, ...(instructions && { instructions }) },
+          payload: { facet: voiceAi, ...(instructions && { instructions }) },
         });
         await came.promise;
       } finally {
@@ -451,7 +458,9 @@ export async function openRoom(
       await link.cd(path).append({ type: SAY, payload: { text } });
     },
     async answer(askId, text) {
-      await link.cd(path).append({ type: VOICE_ANSWER, payload: { id: askId, text, done: true } });
+      await link
+        .cd(path)
+        .append({ type: VOICES[voiceAi].answer, payload: { id: askId, text, done: true } });
     },
     async end(why) {
       if (!over) {
