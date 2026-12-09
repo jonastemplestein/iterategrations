@@ -110,14 +110,10 @@ try {
     { pcm: samples(6, 5, 8, 7), last: true },
   );
 
-  // THE CALL HANGS THE PHONE UP. The voice hung up after the goodbyes, and the room ended the
-  // phone that it left alone (a member on the call's page ends the phone the same way): no new
-  // voice is asked for, the line hangs up, and what was said is the call's record.
+  // SOMEONE ON THE CALL HANGS THE PHONE UP (a member on the call's page, or the voice agent after
+  // the goodbyes, which ends the call): the line hangs up, and what was said is the call's record.
   rooms.said(room, { actor: `phone:${String(phone.leg)}`, name: `+${member}` }, "Is anyone there?");
   rooms.said(room, { actor: `agent:${VOICE_FACET}`, name: VOICE_FACET }, "Yes, hello.", true);
-  rooms.endVoice(room, "hung up");
-  await moment(150);
-  assert.equal(on("voice/session-requested").length, 1, "a voice that hung up is not brought back");
   mind.say(room, [
     { type: "call/phone-changed", payload: { leg: phone.leg, state: "ended", why: "hangup" } },
   ]);
