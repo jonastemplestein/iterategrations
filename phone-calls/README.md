@@ -133,7 +133,9 @@ last one stands) and puts it on the call's `call-ended` fact as `waitingList.ema
 caller says yes, it is the address that the voice has just read back to them; otherwise it is the
 address in the caller's own words. An address is read as it is written, or as it is said aloud
 where its beginning is plain ("my email is sam at example dot com", `waiting-list.ts`). Each delegation also
-leaves a `phone-calls/waiting-list-email-outcome` fact, without the address. The lend sends no SMS
+leaves a `phone-calls/waiting-list-email-outcome` fact, without the address. A delegation that
+begins `Build:` is none of that: the lend notes nothing, leaves no such fact, and answers the voice
+that it was passed on; the mind's own code reads the ask on the room's log. The lend sends no SMS
 and no email; the mind's own code reads `call-ended` and decides whether to send one waiting-list
 email. `itx.phoneCalls.salesPolicy()` describes it.
 
