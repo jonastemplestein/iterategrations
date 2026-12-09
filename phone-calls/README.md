@@ -127,17 +127,20 @@ A note for a caller's next call is kv `phone-calls/answer/<digits>` (else WhatsA
 payloads (`metrics.bridge` counts 20 ms frames), each with `line`: the lend's number the call is on.
 
 **A sales line** (`calls-iterate.ts`, a line named in `PHONE_CALLS_SALES_LINE`; its instructions are `sales-calls.md` of the mind's config repo) has no
-general agent. Its voice can only delegate what the caller said, which the lend treats as data. The
-one effect of those words: the lend notes one email address for the call (at most 3 changes, the
-last one stands) and puts it on the call's `call-ended` fact as `waitingList.email`. When the
-caller says yes, it is the address that the voice has just read back to them; otherwise it is the
-address in the caller's own words. An address is read as it is written, or as it is said aloud
-where its beginning is plain ("my email is sam at example dot com", `waiting-list.ts`). Each delegation also
-leaves a `phone-calls/waiting-list-email-outcome` fact, without the address. A delegation that
-begins `Build:` is none of that: the lend notes nothing, leaves no such fact, and answers the voice
-that it was passed on; the mind's own code reads the ask on the room's log. The lend sends no SMS
-and no email; the mind's own code reads `call-ended` and decides whether to send one waiting-list
-email. `itx.phoneCalls.salesPolicy()` describes it.
+general agent. That file names the line's voice AI as its `## Voice` (a blockquote line, as its
+`## Opening` is: `> voice-openai`); with none named it is `voice-gemini`, as on every other call.
+Its voice can only delegate what the caller said, which the lend treats as data. Words with an
+address in them, and a yes to an address that the voice has just read back, are about the waiting
+list: the lend notes one email address for the call (at most 3 changes, the last one stands) and
+puts it on the call's `call-ended` fact as `waitingList.email`. When the caller says yes, it is
+the address that the voice read back; otherwise it is the address in the caller's own words. An
+address is read as it is written, or as it is said aloud where its beginning is plain ("my email
+is sam at example dot com", `waiting-list.ts`). Each such delegation also leaves a
+`phone-calls/waiting-list-email-outcome` fact, without the address. Any other words are for the
+caller's page: the lend notes nothing, answers the voice that it was passed on, and leaves a
+`phone-calls/build-asked` fact (`{ callId, streamPath, id, request }`), which the mind's own code
+reads. The lend sends no SMS and no email; the mind's own code reads `call-ended` and decides
+whether to send one waiting-list email. `itx.phoneCalls.salesPolicy()` describes it.
 
 **`calls-iterate.ts` carries a call in a room.** In that copy a call is a call of the mind's
 stdlib/media, and needs no voice app: the room is the context of the caller's agent (`streamPath`),

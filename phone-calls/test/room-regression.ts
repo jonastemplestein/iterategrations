@@ -14,7 +14,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "./pretend-mind.ts";
 import { pretendRoomMind } from "./pretend-room.ts";
-import { VOICE_FACET } from "../room.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "phone-room-"));
 const passwords = join(dir, "passwords");
@@ -84,7 +83,7 @@ try {
     ["in", `+${member}`, "Hello Sam."],
   );
   const asked = on("voice/session-requested")[0]!.payload;
-  assert.equal(asked.facet, VOICE_FACET);
+  assert.equal(asked.facet, "voice-gemini");
   assert.match(asked.instructions, /rang this mind's phone number/);
   assert.deepEqual(rooms.created, [room], "the caller's agent is started once");
   await until("the call is up", () => bridge.status()?.answered);
@@ -113,7 +112,7 @@ try {
   // SOMEONE ON THE CALL HANGS THE PHONE UP (a member on the call's page, or the voice agent after
   // the goodbyes, which ends the call): the line hangs up, and what was said is the call's record.
   rooms.said(room, { actor: `phone:${String(phone.leg)}`, name: `+${member}` }, "Is anyone there?");
-  rooms.said(room, { actor: `agent:${VOICE_FACET}`, name: VOICE_FACET }, "Yes, hello.", true);
+  rooms.said(room, { actor: "agent:voice-gemini", name: "voice-gemini" }, "Yes, hello.", true);
   mind.say(room, [
     { type: "call/phone-changed", payload: { leg: phone.leg, state: "ended", why: "hangup" } },
   ]);

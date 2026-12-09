@@ -46,7 +46,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import { openRoom, type RoomMind, type RoomPhone } from "./room.ts";
+import { openRoom, VOICES, type RoomMind, type RoomPhone, type Voice } from "./room.ts";
 import {
   confirms,
   emailIn,
@@ -124,7 +124,8 @@ const MEMBER_WORD = (process.env.PHONE_CALLS_MEMBER_WORD || "").trim();
 // WHICH LINE DOES WHAT is this lend's own rule since 7 December 2026 (before: the mind's
 // `itx.config.routeCall`, which the mind no longer has). A line named in PHONE_CALLS_SALES_LINE is a
 // sales line: a room of its own for each call, with no agent, whose voice is told the mind's own file, sales-calls.md
-// of its config repo, read at each call, with that file's `## Opening` as its first words. Every
+// of its config repo, read at each call, with that file's `## Opening` as its first words. The file
+// names the line's voice AI too, as its `## Voice` (a blockquote, as the opening is). Every
 // other line is "default": the caller's own voice agent, a member as themselves and anyone else as
 // an outside person. A call whose route cannot be had is turned away.
 /** The sales lines (PHONE_CALLS_SALES_LINE: digits with country code, comma-separated). */
@@ -135,12 +136,16 @@ const SALES_LINES = new Set(
     .filter(Boolean),
 );
 const SALES_SOURCE = "sales-calls.md";
+/** The voice AI of a call, unless a sales line's file names another. */
+const VOICE: Voice = "voice-gemini";
+const isVoice = (name: string): name is Voice => Object.hasOwn(VOICES, name);
 type SalesRoute = {
   mode: "sales";
   profile: "sales";
   client: string;
   instructions: string;
   opening: string;
+  voice: Voice;
   source: string;
 };
 type CallRoute = SalesRoute | { mode: "default"; profile: "default"; client: string | null };
@@ -152,12 +157,16 @@ async function routeFor(mind: Mind, line: Line, from: string): Promise<CallRoute
   const instructions = await config.readFile(SALES_SOURCE, { commitOid: await config.tip() });
   const opening = /^## Opening\r?\n\r?\n> (.+)$/m.exec(instructions)?.[1];
   if (!opening) throw new Error(`${SALES_SOURCE} has no ## Opening blockquote`);
+  const voice = /^## Voice\r?\n\r?\n> (.+)$/m.exec(instructions)?.[1]?.trim() ?? VOICE;
+  if (!isVoice(voice))
+    throw new Error(`${SALES_SOURCE} names a voice that calls have not: ${voice}`);
   return {
     mode: "sales",
     profile: "sales",
     client: `phone-sales-${randomUUID()}`,
     instructions,
     opening,
+    voice,
     source: SALES_SOURCE,
   };
 }
@@ -273,6 +282,7 @@ type ActiveCall = {
   sales: {
     client: string;
     prompt: string;
+    voice: Voice;
     commitOid: string;
     /** The address noted for the mind's waiting list, and how many times this call noted one. */
     waitingList: { email: string | null; notes: number };
@@ -386,6 +396,7 @@ async function prepareSales(mind: Mind, current: ActiveCall, route: SalesRoute):
   current.sales = {
     client: route.client,
     prompt: route.instructions,
+    voice: route.voice,
     commitOid,
     waitingList: { email: null, notes: 0 },
     asked: 0,
@@ -406,8 +417,6 @@ function waitingListGuidance(
       return `Not noted yet: the address was heard as ${String(heardAs)}, and that may be wrong. Say to the caller, exactly: "That is ${spelledOut(String(heardAs))}. Is that right?" Delegate once they say yes. If they correct it, read the corrected address back in the same way, one character at a time. Until an address is noted, do not say that they are on the waiting list. No other action is permitted.`;
     case "noted":
       return `The address ${String(email)} is noted for the waiting list. One email goes to it after this call ends; nothing was sent yet, so do not say that an email was sent. Read the address back once so the caller can correct it. To correct it, read the right address back to them with the part before the "at" spelled out letter by letter, and delegate once they say that it is right (${String(left)} changes left). No other action is permitted.`;
-    case "no-address":
-      return 'No address was noted: none could be read in what you read back last, nor in what the caller said. Read the whole address back to the caller with the part before the "at" spelled out letter by letter, ask whether it is right, and delegate once they say yes. Until an address is noted, do not say that they are on the waiting list. No other action is permitted.';
     case "several-addresses":
       return 'No address was noted: more than one email address was heard. Read back the one address that the caller means, with the part before the "at" spelled out letter by letter, and delegate once they say that it is right.';
     case "too-many-changes":
@@ -436,15 +445,20 @@ async function salesMessage(client: string, _words?: unknown) {
 const A_TEST = (who: string) =>
   `THIS WAS A TEST: ${who} is one of our own lines, which rang to test this number. No person was on the call.`;
 
-/** How a sales call's voice begins what it delegates when the caller asks for something to be
- *  built on their page, and what it is answered. The mind passes such an ask on by itself. */
-const BUILD_ASK = "Build:";
+/** What a sales call's voice is answered when the caller asked for something on their page: the
+ *  mind passes it on by itself (`phone-calls/build-asked`). And when the voice handed over no words. */
 const BUILD_PASSED_ON =
   "Passed on: their page changes on their screen in a few seconds. Say so in a few words, and note no address.";
+const NOTHING_HEARD =
+  "Nothing was passed on: what they asked for was not heard. Ask them to say it once more.";
 
-/** What the voice asks on a sales call is data. Its one effect is the email address noted on the
- *  call, which goes on the call's `call-ended` fact; the mind's own code decides whether to send
- *  one email. The voice is answered with what was noted, or why nothing was. */
+/** What the voice asks on a sales call is data: the caller's own words, with no word on what they
+ *  are for. They are about the waiting list when an address is in them, or when they are a yes to
+ *  an address that the voice read back since it last asked about one. Their one effect then is the
+ *  email address noted on the call, which goes on the call's `call-ended` fact; the mind's own
+ *  code decides whether to send one email. Anything else is for the caller's page: it is a
+ *  `build-asked` fact, which the mind's own code reads. The voice is answered with what was noted,
+ *  why nothing was, or that it was passed on. */
 async function salesAsk(
   current: ActiveCall,
   room: RoomPhone,
@@ -454,19 +468,24 @@ async function salesAsk(
   const sales = current.sales;
   if (!sales || current.over || active !== current) return;
   const words = SalesWords.safeParse(request ?? "");
-  const said = words.success ? words.data : "";
-  // The caller's page is changed by the mind's own code, which reads this ask on the room's log:
-  // here it is no word on an address, and it spends none of the call's changes.
-  if (said.startsWith(BUILD_ASK)) {
-    await room.answer(askId, BUILD_PASSED_ON);
+  const said = words.success ? words.data.trim() : "";
+  // A yes is to the address that the voice read back since it last asked, which is the address as
+  // the voice understood it; anything else may hold the address itself, as the caller said it.
+  const read = confirms(said) ? readBack(voiceStretches(current.said.slice(sales.asked))) : null;
+  const theirs = emailIn(said);
+  if (!read && !theirs.ok && theirs.status === "no-address" && !theirs.heardAs) {
+    // no word on an address: it spends none of the call's changes
+    await room.answer(askId, said ? BUILD_PASSED_ON : NOTHING_HEARD);
+    if (said)
+      await record("build-asked", {
+        callId: current.callId,
+        streamPath: current.agentPath,
+        id: askId,
+        request: said,
+      });
     return;
   }
-  // A live voice hands over the caller's own words. A yes is to the address that the voice read
-  // back since it last asked, which is the address as the voice understood it; anything else may
-  // hold the address itself, as the caller said it.
-  const read = confirms(said) ? readBack(voiceStretches(current.said.slice(sales.asked))) : null;
   sales.asked = current.said.length;
-  const theirs = emailIn(said);
   const found = read?.sure ? ({ ok: true, email: read.address } as const) : theirs;
   const source = read?.sure ? "the voice's read-back" : "the caller's words";
   // an address that was heard, but not plainly: the voice reads it back one character at a time
@@ -475,7 +494,7 @@ async function salesAsk(
   // the address that is noted already, said or confirmed once more, is no change
   const again = found.ok && found.email === waitingList.email;
   const outcome: WaitingListOutcome = !found.ok
-    ? { ok: false, status: heardAs && found.status === "no-address" ? "unsure" : found.status }
+    ? { ok: false, status: found.status === "several-addresses" ? found.status : "unsure" }
     : !again && waitingList.notes >= WAITING_LIST_CHANGES
       ? { ok: false, status: "too-many-changes" }
       : { ok: true, status: "noted" };
@@ -951,6 +970,7 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
     // a call that came in rings in the room until it is picked up; a phone that joins again is
     // back in it at once
     ringing: current.direction === "in" || resumed,
+    voice: current.sales?.voice ?? VOICE,
     // said by the room once the person is there to hear it: a caller at once, a person this lend
     // rang after their own "hello?" (an opening said at once talked over it, 8 Dec 2026)
     ...(!resumed && current.opening && { opening: current.opening }),
@@ -1590,7 +1610,7 @@ export default async function provide(connection: { itx: Mind }) {
               route.mode === "sales"
                 ? route.opening
                 : (ANSWER_WITH[from] ?? ANSWER_WITH.default ?? "Hello."),
-            ...(route.mode === "sales" && { source: route.source }),
+            ...(route.mode === "sales" && { source: route.source, voice: route.voice }),
           };
         } catch (error) {
           return { line: line.number, ready: line.ready, error: String(error).slice(0, 300) };
@@ -1613,6 +1633,7 @@ export default async function provide(connection: { itx: Mind }) {
         source: sales.map((line) => line.source),
         commitOid,
         opening: sales[0]!.opening ?? null,
+        voice: sales[0]!.voice ?? null,
         backend:
           "notes one email address a call for the mind's waiting list; no general agent or other tools",
         waitingList: {
@@ -1624,7 +1645,7 @@ export default async function provide(connection: { itx: Mind }) {
         emailFollowup:
           "the bridge sends no email; the mind may send one waiting-list email after the call",
         buildAsks:
-          "a delegation that begins \"Build:\" notes nothing and is answered as passed on; the mind's own code reads it on the room's log",
+          "a delegation with no word on an address notes nothing and is answered as passed on; the mind's own code reads it as phone-calls/build-asked",
         maxSeconds: SALES_MAX_MS / 1000,
       };
     },

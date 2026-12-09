@@ -14,7 +14,7 @@ const SAID_WHOLE = /^[a-z0-9._+-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/
  *  enough to note it: the voice is given it to read back one character at a time. */
 export type WaitingListOutcome =
   | { ok: true; status: "noted" }
-  | { ok: false; status: "no-address" | "unsure" | "several-addresses" | "too-many-changes" };
+  | { ok: false; status: "unsure" | "several-addresses" | "too-many-changes" };
 
 // AN ADDRESS AS IT IS SAID ALOUD. A live voice hands over the caller's words as it heard them, and
 // reads an address back the same way ("sam at example dot com", "s, a, m, at example dot com"), so
