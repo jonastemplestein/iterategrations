@@ -436,6 +436,12 @@ async function salesMessage(client: string, _words?: unknown) {
 const A_TEST = (who: string) =>
   `THIS WAS A TEST: ${who} is one of our own lines, which rang to test this number. No person was on the call.`;
 
+/** How a sales call's voice begins what it delegates when the caller asks for something to be
+ *  built on their page, and what it is answered. The mind passes such an ask on by itself. */
+const BUILD_ASK = "Build:";
+const BUILD_PASSED_ON =
+  "Passed on: their page changes on their screen in a few seconds. Say so in a few words, and note no address.";
+
 /** What the voice asks on a sales call is data. Its one effect is the email address noted on the
  *  call, which goes on the call's `call-ended` fact; the mind's own code decides whether to send
  *  one email. The voice is answered with what was noted, or why nothing was. */
@@ -449,6 +455,12 @@ async function salesAsk(
   if (!sales || current.over || active !== current) return;
   const words = SalesWords.safeParse(request ?? "");
   const said = words.success ? words.data : "";
+  // The caller's page is changed by the mind's own code, which reads this ask on the room's log:
+  // here it is no word on an address, and it spends none of the call's changes.
+  if (said.startsWith(BUILD_ASK)) {
+    await room.answer(askId, BUILD_PASSED_ON);
+    return;
+  }
   // A live voice hands over the caller's own words. A yes is to the address that the voice read
   // back since it last asked, which is the address as the voice understood it; anything else may
   // hold the address itself, as the caller said it.
@@ -1612,6 +1624,8 @@ export default async function provide(connection: { itx: Mind }) {
         },
         emailFollowup:
           "the bridge sends no email; the mind may send one waiting-list email after the call",
+        buildAsks:
+          "a delegation that begins \"Build:\" notes nothing and is answered as passed on; the mind's own code reads it on the room's log",
         maxSeconds: SALES_MAX_MS / 1000,
       };
     },

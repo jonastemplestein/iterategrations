@@ -178,6 +178,17 @@ try {
     );
     assert.equal(response.payload.text, denied.payload.text);
   }
+  // An ask to build something on the caller's page is answered with its own fixed line, and is no
+  // word on an address.
+  const outcomes = () =>
+    mind.events.filter((e) => e.type === "phone-calls/waiting-list-email-outcome").length;
+  const outcomesBeforeBuild = outcomes();
+  rooms.ask(salesPath, "ask-build", "Build: a breakout game with lasers, for ada@example.com");
+  const passedOn = await until("build ask answered", () =>
+    answers().find((e) => e.payload.id === "ask-build"),
+  );
+  assert.match(passedOn.payload.text, /^Passed on: their page changes/);
+  assert.equal(outcomes(), outcomesBeforeBuild, "a build ask notes no address");
   assert.equal(rooms.created.length, provisionedBeforeAttacks);
   assert.equal(reads.length, noteReadsBeforeAttacks);
   assert.ok(!toAnAgent());
