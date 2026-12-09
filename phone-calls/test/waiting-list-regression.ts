@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "./pretend-mind.ts";
 import { pretendRoomMind } from "./pretend-room.ts";
+import { VOICE_ANSWER, VOICE_FACET } from "../room.ts";
 import { emailIn, readBack, WAITING_LIST_CHANGES } from "../waiting-list.ts";
 
 // emailIn: the one address in free text, or why there is none
@@ -134,7 +135,7 @@ try {
     return ended().at(-1)!.payload;
   };
   const answers = (room: string) =>
-    mind.events.filter((e) => e.path === room && e.type === "voice-openai/commented");
+    mind.events.filter((e) => e.path === room && e.type === VOICE_ANSWER);
   const outcomeFacts = () =>
     mind.events.filter((e) => e.type === "phone-calls/waiting-list-email-outcome");
   /** The call's voice asks with `words`: the outcome that was recorded, and what it is answered. */
@@ -201,7 +202,7 @@ try {
   // caller's own words. A read-back that the caller spoke over, or a name of two words, is only
   // heard: the voice is given it to read back one character at a time, and a yes to that notes it.
   const third = await begin("said-aloud", "447700900003");
-  const voice = { actor: "agent:voice-openai", name: "voice-openai" };
+  const voice = { actor: `agent:${VOICE_FACET}`, name: VOICE_FACET };
   const aloud = await note(
     third,
     "It is for my family. My email address is ada at example dot com.",

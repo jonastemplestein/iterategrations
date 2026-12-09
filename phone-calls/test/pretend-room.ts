@@ -4,6 +4,7 @@
 // is asked for and ends with the phone, and the sockets that phones open (a pretend WebSocket in
 // place of the global one).
 import { pretendMind } from "./pretend-mind.ts";
+import { VOICE_FACET } from "../room.ts";
 
 type Listener = ((event: { data?: string; code?: number }) => void) | null;
 
@@ -65,7 +66,7 @@ export function pretendRoomMind() {
     mind.say(path, [
       {
         type: "voice/session-changed",
-        payload: { facet: "voice-openai", session, phase: "ended", why },
+        payload: { facet: VOICE_FACET, session, phase: "ended", why },
       },
     ]);
   };

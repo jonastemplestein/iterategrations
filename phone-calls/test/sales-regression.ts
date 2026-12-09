@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "./pretend-mind.ts";
 import { pretendRoomMind } from "./pretend-room.ts";
+import { VOICE_ANSWER } from "../room.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "phone-sales-"));
 const passwords = join(dir, "passwords");
@@ -145,8 +146,7 @@ try {
   );
   // What the voice delegates reaches this lend and nobody else: the message that the room's rule
   // brings here is told to no one, and the ask is answered with the one fixed guidance.
-  const answers = () =>
-    mind.events.filter((e) => e.path === salesPath && e.type === "voice-openai/commented");
+  const answers = () => mind.events.filter((e) => e.path === salesPath && e.type === VOICE_ANSWER);
   const before = mind.events.length;
   await bridge.salesMessage(
     client,

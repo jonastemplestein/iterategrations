@@ -29,8 +29,8 @@
 import { randomUUID } from "node:crypto";
 
 /** The voice AI of a phone call, and the fact that answers what it asks (stdlib media/voices). */
-export const VOICE_FACET = "voice-openai";
-const VOICE_ANSWER = "voice-openai/commented";
+export const VOICE_FACET = "voice-gemini";
+export const VOICE_ANSWER = "voice-gemini/answered";
 
 const PHONE_CHANGED = "call/phone-changed";
 const SAID = "call/said";
