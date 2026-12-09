@@ -605,11 +605,10 @@ function lineFor(spelled: string): Line | undefined {
   return [...lines.values()].find((line) => line.digits === digits);
 }
 
-/** Why a voice session ends on purpose: someone on the call ended it (a member who takes the call
- *  over on a page) or the room ended it with the call ("requested"), or the voice itself hung up
- *  after the goodbyes ("hung up": the room then ends the phone it left alone). Any other end is
- *  the voice failing, and the call gets a new one. */
-const VOICE_ENDED_ON_PURPOSE = new Set(["requested", "hung up"]);
+/** Why a voice session ends when someone on the call ended it (a member who takes the call over
+ *  on a page), or the room ended it with the call. Any other end is the voice failing, and the
+ *  call gets a new one. */
+const VOICE_ENDED_ON_PURPOSE = "requested";
 /** The room's reasons for ending this line's phone on purpose: someone on the call hung it up, or
  *  it rang too long. Any other end is the room losing the phone, which then joins it again. */
 const PHONE_ENDED_ON_PURPOSE = new Set(["hangup", "ring-timeout"]);
@@ -1008,7 +1007,7 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
       voiceEnded: (why) => {
         if (!mine()) return;
         current.metrics.voiceEnds.push(why);
-        if (VOICE_ENDED_ON_PURPOSE.has(why)) return;
+        if (why === VOICE_ENDED_ON_PURPOSE) return;
         if (current.answeredAt === null || current.reconnects >= MAX_VOICE_RECONNECTS) {
           tell(current.line, { hangup: true });
           return;
