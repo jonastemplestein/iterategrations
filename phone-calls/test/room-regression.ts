@@ -1,6 +1,7 @@
 // room-regression.ts — a call on a default line is a phone in the caller's room (room.ts): what
-// the line and the room say to each other, someone on the call hanging the phone up, and a voice
-// or a phone that is lost mid-call coming back. Over the pretend bridge and a pretend room.
+// the line and the room say to each other, someone on the call hanging the phone up, a voice or a
+// phone that is lost mid-call coming back, and the facts of a call whose link to the mind was
+// lost. Over the pretend bridge and a pretend room.
 import assert from "node:assert/strict";
 import {
   appendFileSync,
@@ -210,8 +211,42 @@ try {
     );
   }
 
+  // THE LINK TO THE MIND IS LOST AS A CALL COMES IN (a deploy of the mind closes it for a moment).
+  // The call's receipt lands and its answer is lost; nothing after it can be written, and the
+  // call is turned away. The next connection writes what the log has not: the call's receipt and
+  // its end are each on it once.
+  let gone = false;
+  const away = () =>
+    Promise.reject(new Error("Attempted to use RPC stub after it has been disposed."));
+  const dropping = {
+    ...api,
+    cd: (path: string) => {
+      const context = api.cd(path);
+      return {
+        ...context,
+        append: async (...events: Parameters<typeof context.append>) => {
+          if (gone) return away();
+          gone = events.some((event) => event.type === "phone-calls/call-received");
+          const written = await context.append(...events);
+          return gone ? away() : written;
+        },
+      };
+    },
+  };
+  await provide({ itx: dropping as never });
+  lineSays({ event: "incoming", callId: "in-lost", number: member });
+  await until("the call is turned away", () => heard().some((e) => e.reject === "in-lost"));
+  const ofLost = (type: string) =>
+    mind.events.filter((e) => e.type === `phone-calls/${type}` && e.payload.callId === "in-lost");
+  await moment(50);
+  assert.deepEqual([ofLost("call-received").length, ofLost("call-ended").length], [1, 0]);
+  await provide({ itx: api as never });
+  await until("the call's end is on the log", () => ofLost("call-ended").length === 1);
+  assert.equal(ofLost("call-ended")[0]!.payload.answered, false);
+  assert.equal(ofLost("call-received").length, 1);
+
   console.log(
-    "PASS: a call in a room: ringing with its opening, the voice with the brief, audio both ways, hung up from the call, a failed voice and a lost phone come back, a placed call dials then rings, a stranger's message is one mail and a test line's says so",
+    "PASS: a call in a room: ringing with its opening, the voice with the brief, audio both ways, hung up from the call, a failed voice and a lost phone come back, a placed call dials then rings, a stranger's message is one mail and a test line's says so, a call whose link was lost has its end on the log",
   );
   process.exit(0);
 } catch (error) {
