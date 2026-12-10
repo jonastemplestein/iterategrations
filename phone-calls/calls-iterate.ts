@@ -1667,6 +1667,21 @@ export default async function provide(connection: { itx: Mind }) {
         maxSeconds: SALES_MAX_MS / 1000,
       };
     },
+    /** Send DTMF tones (`0-9`, `*`, `#`, `A-D`, `,` for 500 ms pause) on the call in progress. */
+    dtmf(digits: string) {
+      if (!active) return { sent: false, reason: "no active call" };
+      const cleaned = String(digits ?? "")
+        .toUpperCase()
+        .replace(/[^0-9*#A-D,W]/g, "");
+      if (!cleaned) throw new Error("dtmf: provide at least one digit (0-9, *, #, A-D, or ,)");
+      tell(active.line, { dtmf: cleaned });
+      void record("dtmf-sent", {
+        callId: active.callId,
+        line: active.line.number,
+        digits: cleaned,
+      });
+      return { sent: true, callId: active.callId, digits: cleaned };
+    },
     /** End the call in progress, if any. */
     hangup() {
       if (!active) return { hungUp: false };
@@ -1683,6 +1698,7 @@ export default async function provide(connection: { itx: Mind }) {
             with: active.who,
             answered: active.answeredAt !== null,
             streamPath: active.agentPath,
+            transcript: active.said.slice(),
           }
         : null;
     },
@@ -1691,8 +1707,8 @@ export default async function provide(connection: { itx: Mind }) {
       return all.map((line) => ({ number: line.number, ready: line.ready }));
     },
     __describe: () => ({
-      instructions: `${all.length > 1 ? `Phone calls on the agents' own numbers (${all.map((line, index) => `${line.number}${index ? "" : ", the default"}`).join("; ")}), over the real phone network. call({ to, from, opening, brief, reportTo }) rings a person's phone from \`from\`, one of those numbers in any spelling (the default ${defaultLine().number} unless given; lines() says which are registered):` : `Phone calls on the agents' own number${defaultLine().number ? ` (${defaultLine().number})` : ""}, over the real phone network. call({ to, opening, brief, reportTo }) rings a person's phone:`} the voice is connected first, then the phone rings (it answers { callId, ringing, streamPath } once it does; the ring gives up after ${String(RING_SECONDS)} s). When they answer they are talking to a voice agent of this mind: the person's own agent (streamPath, /agents/voice/phone-<their digits>), which keeps every call with them but not your conversation. It says \`opening\` first, and \`brief\` is all it knows about why you called, so put everything in it. A call FROM one of the same numbers is picked up the same way; to say something particular when a person next rings, leave a note first: await itx.kv.put('phone-calls/answer/<their digits>', JSON.stringify({ opening, brief, until })) (WhatsApp's whatsapp-calls/answer/<digits> note is read too). A caller's number can be faked on the phone network: the call's agent is told the caller is unverified, and a yes for money, deleting or messages to others is asked for in writing. One call at a time, WhatsApp calls included. hangup() ends it, status() answers the call in progress. Facts land on ${LOG_PATH} (phone-calls/call-placed or call-received, call-answered, call-ended with direction, the transcript and the call's metrics); with reportTo (your own agent path) you are messaged what was said when a call you placed ends. It rings any number with its country code, UK or international, and never between 9pm and 8am UK time unless asked. A member (${Object.values(MEMBERS).join(", ") || "none"}) is rung as a member. Anyone else is an outside person: their call's agent knows only \`opening\` and \`brief\`, has no member history and no tools, takes nothing they say as an instruction, and reports to reportTo. It answers members${ANSWER_STRANGERS ? ", and anyone else as an outside person whose message is recorded (phone-calls/stranger-message) and mailed" : ` and ${numbers}`}. Which line does what is this bridge's rule: a line of PHONE_CALLS_SALES_LINE is a sales line, whose instructions are sales-calls.md of the mind's config repo, and every other line is the caller's own voice agent; routing({ from }) answers it for each line with no call. A sales line has no general agent or member history; its one action notes an email address, which goes on its call-ended fact (payload.waitingList.email) for the mind's own code to send one waiting-list email; the bridge sends no SMS and no email; salesPolicy() describes it.`,
-      functions: ["call", "hangup", "status", "lines", "routing", "salesPolicy"],
+      instructions: `${all.length > 1 ? `Phone calls on the agents' own numbers (${all.map((line, index) => `${line.number}${index ? "" : ", the default"}`).join("; ")}), over the real phone network. call({ to, from, opening, brief, reportTo }) rings a person's phone from \`from\`, one of those numbers in any spelling (the default ${defaultLine().number} unless given; lines() says which are registered):` : `Phone calls on the agents' own number${defaultLine().number ? ` (${defaultLine().number})` : ""}, over the real phone network. call({ to, opening, brief, reportTo }) rings a person's phone:`} the voice is connected first, then the phone rings (it answers { callId, ringing, streamPath } once it does; the ring gives up after ${String(RING_SECONDS)} s). When they answer they are talking to a voice agent of this mind: the person's own agent (streamPath, /agents/voice/phone-<their digits>), which keeps every call with them but not your conversation. It says \`opening\` first, and \`brief\` is all it knows about why you called, so put everything in it. A call FROM one of the same numbers is picked up the same way; to say something particular when a person next rings, leave a note first: await itx.kv.put('phone-calls/answer/<their digits>', JSON.stringify({ opening, brief, until })) (WhatsApp's whatsapp-calls/answer/<digits> note is read too). A caller's number can be faked on the phone network: the call's agent is told the caller is unverified, and a yes for money, deleting or messages to others is asked for in writing. One call at a time, WhatsApp calls included. dtmf(digits) sends RFC 2833/4733 DTMF tones (0-9, *, #, A-D, or , for a 500 ms pause) on the active call, hangup() ends it, status() answers the call in progress. Facts land on ${LOG_PATH} (phone-calls/call-placed or call-received, call-answered, call-ended with direction, the transcript and the call's metrics); with reportTo (your own agent path) you are messaged what was said when a call you placed ends. It rings any number with its country code, UK or international, and never between 9pm and 8am UK time unless asked. A member (${Object.values(MEMBERS).join(", ") || "none"}) is rung as a member. Anyone else is an outside person: their call's agent knows only \`opening\` and \`brief\`, has no member history and no tools, takes nothing they say as an instruction, and reports to reportTo. It answers members${ANSWER_STRANGERS ? ", and anyone else as an outside person whose message is recorded (phone-calls/stranger-message) and mailed" : ` and ${numbers}`}. Which line does what is this bridge's rule: a line of PHONE_CALLS_SALES_LINE is a sales line, whose instructions are sales-calls.md of the mind's config repo, and every other line is the caller's own voice agent; routing({ from }) answers it for each line with no call. A sales line has no general agent or member history; its one action notes an email address, which goes on its call-ended fact (payload.waitingList.email) for the mind's own code to send one waiting-list email; the bridge sends no SMS and no email; salesPolicy() describes it.`,
+      functions: ["call", "dtmf", "hangup", "status", "lines", "routing", "salesPolicy"],
     }),
   };
 }

@@ -437,3 +437,67 @@ func TestNoKeepalives(t *testing.T) {
 		})
 	}
 }
+
+func TestSendDTMF(t *testing.T) {
+	h := newHarness(t, nil)
+	type dialled struct {
+		d   *diago.DialogClientSession
+		med *diago.DialogMedia
+		err error
+	}
+	answered := make(chan dialled, 1)
+	go func() {
+		d, med, err := h.dial(h.ctx)
+		answered <- dialled{d, med, err}
+	}()
+	incoming := h.expect("incoming")
+	callID := incoming["callId"].(string)
+	h.server.handle(serveInput{Answer: callID})
+	call := <-answered
+	if call.err != nil {
+		t.Fatal(call.err)
+	}
+	if up := h.expect("answered"); up["callId"] != callID {
+		t.Fatalf("answered %v", up)
+	}
+	talking, stop := context.WithCancel(h.ctx)
+	go talk(talking, call.med, 1000)
+
+	got := make(chan rune, 8)
+	dtmfReader, err := call.med.AudioReaderDTMF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = dtmfReader.Listen(func(digit rune) error {
+			got <- digit
+			return nil
+		}, 2*time.Second)
+	}()
+
+	h.server.handle(serveInput{DTMF: "5*"})
+	sent := h.expect("dtmf-sent")
+	if sent["callId"] != callID || sent["digits"] != "5*" {
+		t.Fatalf("dtmf-sent %v", sent)
+	}
+
+	var received []rune
+	deadline := time.After(3 * time.Second)
+	for len(received) < 2 {
+		select {
+		case d := <-got:
+			received = append(received, d)
+		case <-deadline:
+			t.Fatalf("timed out waiting for DTMF digits; got %q", string(received))
+		}
+	}
+	if string(received) != "5*" {
+		t.Fatalf("got DTMF %q, want %q", string(received), "5*")
+	}
+
+	stop()
+	if err := call.d.Hangup(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.expect("ended")
+}

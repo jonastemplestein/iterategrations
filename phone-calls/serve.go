@@ -117,6 +117,7 @@ type liveCall struct {
 	ended     atomic.Bool
 	over      sync.Once
 	done      chan struct{} // closed when the call is over: its media loops stop
+	dtmf      chan rune     // RFC 2833/4733 digits to send from sendLoop
 	lastHeard atomic.Int64  // unix ms of the newest packet from the line
 
 	mu      sync.Mutex
@@ -133,6 +134,7 @@ type serveInput struct {
 	PCM    string `json:"pcm"`
 	Last   bool   `json:"last"`
 	Clear  bool   `json:"clear"`
+	DTMF   string `json:"dtmf"`
 	Hangup bool   `json:"hangup"`
 }
 
@@ -446,7 +448,7 @@ func (s *server) hangUp(lc *liveCall, reason string) {
 
 // up marks lc as answered and carries its audio both ways until it is over.
 func (s *server) up(lc *liveCall, med *diago.DialogMedia) error {
-	writer, err := med.AudioWriter()
+	writer, err := med.AudioWriterDTMF()
 	if err != nil {
 		return err
 	}
@@ -489,17 +491,38 @@ func (s *server) watch(lc *liveCall) {
 // sendLoop plays the voice's queue to the line, one 20 ms packet every 20 ms, silence when there
 // is nothing to say: a steady stream also keeps the NAT's mapping and the far end's jitter
 // buffer open.
-func (s *server) sendLoop(lc *liveCall, writer io.Writer) {
+func (s *server) sendLoop(lc *liveCall, writer *diago.DTMFWriter) {
 	down := newDownsampler()
 	silence := make([]int16, voiceFrame)
 	payload := make([]byte, lineFrameSamples)
 	tick := time.NewTicker(frameMs * time.Millisecond)
 	defer tick.Stop()
+	dtmfGap := 0 // silence frames to send before the next queued DTMF digit
 	for {
 		select {
 		case <-lc.done:
 			return
 		case <-tick.C:
+		}
+		if dtmfGap > 0 {
+			dtmfGap--
+		} else if lc.dtmf != nil {
+			select {
+			case r := <-lc.dtmf:
+				if r == ',' || r == 'W' {
+					dtmfGap = 24 // 500 ms pause (this tick + 24 more)
+				} else {
+					if err := writer.WriteDTMF(r); err != nil {
+						if !lc.ended.Load() {
+							s.log.Warn().Err(err).Str("call_id", lc.id).Str("digit", string(r)).Msg("DTMF to the line failed")
+						}
+						return
+					}
+					dtmfGap = 4 // 80 ms inter-digit gap
+					continue
+				}
+			default:
+			}
 		}
 		frame := lc.voice.readFrame()
 		if frame == nil {
@@ -576,7 +599,7 @@ func (s *server) onInvite(d *diago.DialogServerSession) {
 	if unescaped, err := url.PathUnescape(raw); err == nil {
 		raw = unescaped
 	}
-	lc := &liveCall{id: newID(), direction: "in", voice: newVoiceQueue(), done: make(chan struct{}), decided: make(chan string, 1)}
+	lc := &liveCall{id: newID(), direction: "in", voice: newVoiceQueue(), done: make(chan struct{}), dtmf: make(chan rune, 64), decided: make(chan string, 1)}
 	s.mu.Lock()
 	s.ringing[lc.id] = lc
 	s.mu.Unlock()
@@ -689,7 +712,7 @@ func (s *server) reject(callID string) {
 // place rings target (E.164, "+44…"; or one of the line's own service codes, "*105") and gives up
 // when nobody has answered after `ring`.
 func (s *server) place(target string, ring time.Duration) {
-	lc := &liveCall{id: newID(), direction: "out", voice: newVoiceQueue(), done: make(chan struct{})}
+	lc := &liveCall{id: newID(), direction: "out", voice: newVoiceQueue(), done: make(chan struct{}), dtmf: make(chan rune, 64)}
 	s.mu.Lock()
 	if s.active != nil {
 		s.mu.Unlock()
@@ -879,6 +902,21 @@ func (s *server) handle(input serveInput) {
 	}
 	if input.Last {
 		lc.voice.last()
+	}
+	if input.DTMF != "" {
+		var queued []rune
+		for _, r := range strings.ToUpper(input.DTMF) {
+			if (r >= '0' && r <= '9') || r == '*' || r == '#' || (r >= 'A' && r <= 'D') || r == ',' || r == 'W' {
+				select {
+				case lc.dtmf <- r:
+					queued = append(queued, r)
+				default:
+				}
+			}
+		}
+		if len(queued) > 0 {
+			s.emit(map[string]any{"event": "dtmf-sent", "callId": lc.id, "digits": string(queued)})
+		}
 	}
 	if input.Hangup {
 		reason := "cancelled"

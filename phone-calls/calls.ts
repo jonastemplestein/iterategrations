@@ -1104,6 +1104,21 @@ export default async function provide(connection: { itx: Mind }) {
   const numbers = [...ALLOWED].map((n) => `+${n}`).join(", ") || "nobody";
   return {
     call,
+    /** Send DTMF tones (`0-9`, `*`, `#`, `A-D`, `,` for 500 ms pause) on the call in progress. */
+    dtmf(digits: string) {
+      if (!active) return { sent: false, reason: "no active call" };
+      const cleaned = String(digits ?? "")
+        .toUpperCase()
+        .replace(/[^0-9*#A-D,W]/g, "");
+      if (!cleaned) throw new Error("dtmf: provide at least one digit (0-9, *, #, A-D, or ,)");
+      tell(active.line, { dtmf: cleaned });
+      void record("dtmf-sent", {
+        callId: active.callId,
+        line: active.line.number,
+        digits: cleaned,
+      });
+      return { sent: true, callId: active.callId, digits: cleaned };
+    },
     /** End the call in progress, if any. */
     hangup() {
       if (!active) return { hungUp: false };
@@ -1120,6 +1135,7 @@ export default async function provide(connection: { itx: Mind }) {
             with: active.who,
             answered: active.answeredAt !== null,
             streamPath: active.agentPath,
+            transcript: active.said.slice(),
           }
         : null;
     },
@@ -1128,8 +1144,8 @@ export default async function provide(connection: { itx: Mind }) {
       return all.map((line) => ({ number: line.number, ready: line.ready }));
     },
     __describe: () => ({
-      instructions: `${all.length > 1 ? `Phone calls on the agents' own numbers (${all.map((line, index) => `${line.number}${index ? "" : ", the default"}`).join("; ")}), over the real phone network. call({ to, from, opening, brief, reportTo }) rings a person's phone from \`from\`, one of those numbers in any spelling (the default ${defaultLine().number} unless given; lines() says which are registered):` : `Phone calls on the agents' own number${defaultLine().number ? ` (${defaultLine().number})` : ""}, over the real phone network. call({ to, opening, brief, reportTo }) rings a person's phone:`} the voice is connected first, then the phone rings (it answers { callId, ringing, streamPath } once it does; the ring gives up after ${String(RING_SECONDS)} s). When they answer they are talking to a voice agent of this mind: the person's own agent (streamPath, /agents/voice/phone-<their digits>), which keeps every call with them but not your conversation. It says \`opening\` first, and \`brief\` is all it knows about why you called, so put everything in it. A call FROM one of the same numbers is picked up the same way; to say something particular when a person next rings, leave a note first: await itx.kv.put('phone-calls/answer/<their digits>', JSON.stringify({ opening, brief, until })) (WhatsApp's whatsapp-calls/answer/<digits> note is read too). A caller's number can be faked on the phone network: the call's agent is told the caller is unverified, and a yes for money, deleting or messages to others is asked for on WhatsApp. One call at a time, WhatsApp calls included. hangup() ends it, status() answers the call in progress. Facts land on ${LOG_PATH} (phone-calls/call-placed or call-received, call-answered, call-ended with direction, the transcript and the call's metrics); with reportTo (your own agent path) you are messaged what was said when a call you placed ends. It may ring anyone; it answers only ${numbers}.`,
-      functions: ["call", "hangup", "status", "lines"],
+      instructions: `${all.length > 1 ? `Phone calls on the agents' own numbers (${all.map((line, index) => `${line.number}${index ? "" : ", the default"}`).join("; ")}), over the real phone network. call({ to, from, opening, brief, reportTo }) rings a person's phone from \`from\`, one of those numbers in any spelling (the default ${defaultLine().number} unless given; lines() says which are registered):` : `Phone calls on the agents' own number${defaultLine().number ? ` (${defaultLine().number})` : ""}, over the real phone network. call({ to, opening, brief, reportTo }) rings a person's phone:`} the voice is connected first, then the phone rings (it answers { callId, ringing, streamPath } once it does; the ring gives up after ${String(RING_SECONDS)} s). When they answer they are talking to a voice agent of this mind: the person's own agent (streamPath, /agents/voice/phone-<their digits>), which keeps every call with them but not your conversation. It says \`opening\` first, and \`brief\` is all it knows about why you called, so put everything in it. A call FROM one of the same numbers is picked up the same way; to say something particular when a person next rings, leave a note first: await itx.kv.put('phone-calls/answer/<their digits>', JSON.stringify({ opening, brief, until })) (WhatsApp's whatsapp-calls/answer/<digits> note is read too). A caller's number can be faked on the phone network: the call's agent is told the caller is unverified, and a yes for money, deleting or messages to others is asked for on WhatsApp. One call at a time, WhatsApp calls included. dtmf(digits) sends RFC 2833/4733 DTMF tones (0-9, *, #, A-D, or , for a 500 ms pause) on the active call, hangup() ends it, status() answers the call in progress. Facts land on ${LOG_PATH} (phone-calls/call-placed or call-received, call-answered, call-ended with direction, the transcript and the call's metrics); with reportTo (your own agent path) you are messaged what was said when a call you placed ends. It may ring anyone; it answers only ${numbers}.`,
+      functions: ["call", "dtmf", "hangup", "status", "lines"],
     }),
   };
 }
