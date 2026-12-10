@@ -197,6 +197,9 @@ pnpm test:go     # the codec, the playout queue, and the bridge against a SIP pe
   over: its microphone frames go over the new link, and its subscription resumes after the last
   fact it saw. The voice's audio from the gap (about a second) is lost. `call-ended` counts the
   moves as `metrics.linkMoves`.
+- **So does a fact** (`calls-iterate.ts`). A fact that happens while the link is away, such as the
+  end of a call that a deploy of the mind cut, is written over the next connection, in order and
+  once (each fact has an idempotency key). Facts that still wait when the process stops are lost.
 - **Goodbyes end the call.** The voice is told to hang up once goodbyes are said, and sometimes
   does not. When the latest thing each side said is a goodbye, the lend hangs up 2.5 s after the
   voice's goodbye has played, unless the person makes a sound; `call-ended` then has

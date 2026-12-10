@@ -17,10 +17,12 @@ export async function until<T>(
 }
 
 /** A mind whose voice app provisions devices and accepts every press a moment after it, and
- *  whose appends, kv and agent messages are kept; `whatsapp` is what itx.whatsappCalls.status()
- *  answers. */
+ *  whose appends (each idempotency key once), kv and agent messages are kept; `whatsapp` is what
+ *  itx.whatsappCalls.status() answers. */
 export function pretendMind() {
   const listeners = new Map<string, (events: unknown[]) => void>();
+  /** The idempotency keys of the events that were appended. */
+  const keys = new Set<string>();
   const mind = {
     /** Deliver events to the subscription on `path`, as the platform would. */
     say: (path: string, events: unknown[]) => listeners.get(path)?.(events),
@@ -53,7 +55,16 @@ export function pretendMind() {
         },
       },
       cd: (path: string) => ({
-        append: async (event: { type: string; payload: Record<string, any> }) => {
+        append: async (event: {
+          type: string;
+          payload: Record<string, any>;
+          idempotencyKey?: string;
+        }) => {
+          // an event whose key the log has is the one that is there: it is not written again
+          if (event.idempotencyKey) {
+            if (keys.has(event.idempotencyKey)) return {};
+            keys.add(event.idempotencyKey);
+          }
           mind.events.push({ path, type: event.type, payload: event.payload });
           const { activation } = event.payload;
           // the relay accepts a press, and a call's end comes back through the subscription
