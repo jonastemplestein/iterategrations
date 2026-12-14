@@ -75,11 +75,13 @@ try {
   socket.send = () => {
     throw new Error("test");
   };
-  assert.throws(() => room.mic(blank), /test/);
+  room.mic(blank);
+  socket.send = () => {};
+  room.mic(blank);
   const { beforeAnswer, disconnected, sendErrors, maxDropRun } = room.stats.media;
   assert.deepEqual(
     [beforeAnswer, disconnected, sendErrors, maxDropRun, room.stats.micFramesSent],
-    [1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 2],
   );
   await room.end("test");
 } finally {

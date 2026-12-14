@@ -527,9 +527,11 @@ export async function openRoom(
           stream_id: streamId,
           media: { track: "inbound", chunk: String(chunk), payload },
         });
-      } catch (error) {
+      } catch {
+        // A failed frame is counted separately. Throwing here would terminate
+        // the shared bridge reader before it could record call-ended.
         media.sendErrors++;
-        throw error;
+        return;
       }
       media.firstSentMs ??= elapsed();
       stats.micFramesSent++;
