@@ -1402,7 +1402,16 @@ async function call(input: CallInput): Promise<Placed> {
     await finished(current, "the phone line is not registered", false);
     throw error;
   }
+  if (current.over) throw new Error("The call ended before dialing.");
   current.placed = Promise.withResolvers<Placed>();
+  // The room allocates a socket only for ringing/live phones. Start that work
+  // alongside INVITE: the first SIP ringing event can coincide with pickup.
+  // Only the SIP events below announce placement and start the audio stream.
+  current.room?.ringing().catch((error: unknown) => {
+    if (current.over) return;
+    console.error(`phone-calls: the call's room did not take the line (${String(error)})`);
+    tell(line, { hangup: true });
+  });
   tell(line, { call: `+${digits}`, ring: RING_SECONDS });
   return await current.placed.promise;
 }
@@ -1536,12 +1545,6 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
     });
     current.placed?.resolve({ callId: current.callId, ringing: true, streamPath });
     current.placed = null;
-    // the room shows the phone ringing, and takes its socket while it rings
-    current.room?.ringing().catch((error: unknown) => {
-      if (current.over) return;
-      console.error(`phone-calls: the call's room did not take the line (${String(error)})`);
-      tell(line, { hangup: true });
-    });
     return;
   }
   if (event.event === "failed") {

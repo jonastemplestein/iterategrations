@@ -11,7 +11,10 @@ class FakeSocket {
   constructor() {
     socket = this;
   }
-  send() {}
+  sent = [];
+  send(data) {
+    this.sent.push(JSON.parse(data));
+  }
   close() {}
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -22,12 +25,12 @@ const mind = {
   }),
   stdlib: { phoneLeg: async () => ({ wsUrl: "unused" }) },
 };
-async function open() {
+async function open(direction = "in") {
   const room = await openRoom(mind, {
     path: "/test",
     number: "",
-    direction: "in",
-    ringing: true,
+    direction,
+    ringing: direction === "in",
     choice: { voice: "voice-gemini", voiceSource: "room" },
     hooks: { audio() {} },
   });
@@ -42,12 +45,76 @@ async function connect() {
 const blank = Buffer.alloc(1920).toString("base64");
 try {
   globalThis.WebSocket = FakeSocket;
+  const clock = globalThis.performance;
+  let now = 0;
+  try {
+    globalThis.performance = { now: () => now };
+    // Immediate pickup, before the room takes the line. The voice must hear
+    // the first words once, in order, after the start event.
+    const quick = await open("out");
+    await quick.ringing();
+    await tick();
+    quick.mic(blank);
+    quick.answered();
+    const frame = (i) => Buffer.alloc(1920, i).toString("base64");
+    for (let i = 1; i <= 33; i++) {
+      now += 60;
+      quick.mic(frame(i));
+    }
+    assert.equal(socket.sent.length, 0);
+    await connect();
+    quick.mic(frame(34));
+    assert.equal(socket.sent[0].event, "start");
+    assert.deepEqual(
+      socket.sent.slice(1).map(({ media }) => [media.chunk, media.payload]),
+      Array.from({ length: 34 }, (_, i) => [String(i + 1), frame(i + 1)]),
+    );
+    assert.equal(quick.stats.media.startupBuffered, 33);
+    assert.equal(quick.stats.media.startupSent, 33);
+    assert.equal(quick.stats.micFramesDropped, 1);
+    assert.equal(quick.stats.media.beforeAnswer, 1);
+    await quick.end("test");
+
+    const late = await open();
+    late.answered();
+    late.mic(blank);
+    now += 2500;
+    late.mic(frame(1));
+    await connect();
+    assert.equal(late.stats.media.beforeOpen, 1);
+    assert.equal(late.stats.media.startupSent, 1);
+    assert.equal(socket.sent[1].media.payload, frame(1));
+    await late.end("test");
+
+    const abandoned = await open();
+    abandoned.answered();
+    abandoned.mic(blank);
+    await abandoned.end("test");
+    await connect();
+    assert.equal(abandoned.stats.media.beforeOpen, 1);
+    assert.equal(abandoned.stats.micFramesDropped, 1);
+    assert.equal(socket.sent.length, 0);
+
+    const early = await open("out");
+    await early.ringing();
+    await connect();
+    assert.equal(socket.sent.length, 0);
+    early.answered();
+    assert.deepEqual(
+      socket.sent.map((m) => m.event),
+      ["start"],
+    );
+    await early.end("test");
+  } finally {
+    globalThis.performance = clock;
+  }
+
   for (const startup of [true, false]) {
     const room = await open();
     if (!startup) await connect();
     room.answered();
     for (let i = 1; i <= 390; i++) {
-      if (startup && i === 24) await connect();
+      if (startup && i === 64) await connect();
       socket.bufferedAmount = !startup && i >= 149 && i <= 171 ? 128001 : 0;
       room.mic(blank);
     }

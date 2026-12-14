@@ -56,6 +56,10 @@ const SOCKET_RETRY_MS = 250;
 /** The most of the person's audio that waits for a slow socket (bytes of JSON): past it a frame is
  *  dropped, so a stall is a gap and not a growing delay. */
 const SOCKET_BACKLOG_BYTES = 128_000;
+// Only between pickup and the very first socket. Bound both the amount of
+// audio (60 ms frames) and its age in case RTP itself stalls.
+const STARTUP_FRAMES = 40;
+const STARTUP_MS = STARTUP_FRAMES * 60;
 /** A move reads at most this many pages of 200 events from the gap. */
 const MOVE_GAP_PAGES = 10;
 /** How long the end of a call waits for the room's last lines of the transcript. */
@@ -148,6 +152,8 @@ function legMetrics() {
     peakBufferedBytes: 0,
     beforeAnswer: 0,
     beforeOpen: 0,
+    startupBuffered: 0,
+    startupSent: 0,
     disconnected: 0,
     backlog: 0,
     sendErrors: 0,
@@ -248,6 +254,43 @@ export async function openRoom(
   const send = (message: Record<string, unknown>) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   };
+  const startup: { pcm: string; at: number }[] = [];
+  const drop = (why: "beforeAnswer" | "beforeOpen" | "disconnected" | "backlog", at: number) => {
+    media[why]++;
+    media.firstDropMs ??= at;
+    media.lastDropMs = at;
+    media.maxDropRun = Math.max(media.maxDropRun, ++dropRun);
+    stats.micFramesDropped++;
+  };
+  const discardStartup = () => {
+    for (const frame of startup) drop("beforeOpen", frame.at);
+    startup.length = 0;
+  };
+  const sendMic = (pcm: string, bufferedAt?: number) => {
+    const buffered = socket?.bufferedAmount ?? 0;
+    media.peakBufferedBytes = Math.max(media.peakBufferedBytes, buffered);
+    if (!started) return drop("beforeAnswer", elapsed());
+    if (socket?.readyState !== WebSocket.OPEN) return drop("disconnected", bufferedAt ?? elapsed());
+    if (buffered > SOCKET_BACKLOG_BYTES) return drop("backlog", bufferedAt ?? elapsed());
+    dropRun = 0;
+    chunk += 1;
+    const payload = swapped(pcm).toString("base64");
+    try {
+      send({
+        event: "media",
+        stream_id: streamId,
+        media: { track: "inbound", chunk: String(chunk), payload },
+      });
+    } catch {
+      // A failed frame is counted separately. Throwing here would terminate
+      // the shared bridge reader before it could record call-ended.
+      media.sendErrors++;
+      return;
+    }
+    media.firstSentMs ??= elapsed();
+    stats.micFramesSent++;
+    if (bufferedAt !== undefined) media.startupSent++;
+  };
   const sendStart = () => {
     if (socket?.readyState !== WebSocket.OPEN) return;
     send({
@@ -256,6 +299,14 @@ export async function openRoom(
       start: { media_format: { encoding: "L16", sample_rate: 16000, channels: 1 } },
     });
     media.startMs ??= elapsed();
+    // The mixer accepts a burst from a single speaker. Drain once in order,
+    // after start and before fresh mic input, without adding a playout delay.
+    const now = elapsed();
+    for (const frame of startup) {
+      if (now - frame.at > STARTUP_MS) drop("beforeOpen", frame.at);
+      else sendMic(frame.pcm, frame.at);
+    }
+    startup.length = 0;
   };
   /** The phone, said on the room's log. */
   const say = (state: "dialing" | "ringing" | "ended", more: Record<string, unknown> = {}) =>
@@ -273,6 +324,7 @@ export async function openRoom(
   const lost = (why: string, byRoom: boolean) => {
     if (over) return;
     over = true;
+    discardStartup();
     forgetMarks();
     waiting?.failed(new Error(`the phone left the call (${why})`));
     try {
@@ -335,14 +387,18 @@ export async function openRoom(
       if (attempt > 0) await pause(SOCKET_RETRY_MS * attempt);
       try {
         media.attempts += 1;
-        const opened = new WebSocket(await addressNow());
+        const url = await addressNow();
+        if (over) return;
+        const opened = new WebSocket(url);
         await new Promise<void>((resolve, reject) => {
           opened.onopen = () => resolve();
           opened.onerror = () => reject(new Error("the socket was refused"));
           opened.onclose = () => reject(new Error("the socket closed before it opened"));
         });
         if (over) return opened.close(1000, "over");
-        opened.onmessage = (message) => fromSocket(message.data);
+        opened.onmessage = (message) => {
+          if (!over && socket === opened) fromSocket(message.data);
+        };
         opened.onerror = () => undefined;
         opened.onclose = (closed) => {
           if (socket !== opened || over) return;
@@ -497,44 +553,22 @@ export async function openRoom(
       takeSocket();
     },
     answered() {
-      media.answerMs ??= elapsed();
+      if (over || started) return;
+      media.answerMs = elapsed();
       started = true;
       sendStart();
     },
     mic(pcm) {
-      media.firstMicMs ??= elapsed();
-      const buffered = socket?.bufferedAmount ?? 0;
-      media.peakBufferedBytes = Math.max(media.peakBufferedBytes, buffered);
-      if (!started || socket?.readyState !== WebSocket.OPEN || buffered > SOCKET_BACKLOG_BYTES) {
-        if (!started) media.beforeAnswer++;
-        else if (socket?.readyState !== WebSocket.OPEN) {
-          if (media.openMs === null) media.beforeOpen++;
-          else media.disconnected++;
-        } else media.backlog++;
-        const at = elapsed();
-        media.firstDropMs ??= at;
-        media.lastDropMs = at;
-        media.maxDropRun = Math.max(media.maxDropRun, ++dropRun);
-        stats.micFramesDropped++;
+      if (over) return;
+      const at = elapsed();
+      media.firstMicMs ??= at;
+      if (started && media.openMs === null) {
+        if (startup.length === STARTUP_FRAMES) drop("beforeOpen", startup.shift()!.at);
+        startup.push({ pcm, at });
+        media.startupBuffered++;
         return;
       }
-      dropRun = 0;
-      chunk += 1;
-      const payload = swapped(pcm).toString("base64");
-      try {
-        send({
-          event: "media",
-          stream_id: streamId,
-          media: { track: "inbound", chunk: String(chunk), payload },
-        });
-      } catch {
-        // A failed frame is counted separately. Throwing here would terminate
-        // the shared bridge reader before it could record call-ended.
-        media.sendErrors++;
-        return;
-      }
-      media.firstSentMs ??= elapsed();
-      stats.micFramesSent++;
+      sendMic(pcm);
     },
     async say(text) {
       await link.cd(path).append({ type: SAY, payload: { text } });
@@ -547,6 +581,7 @@ export async function openRoom(
     async end(why) {
       if (!over) {
         over = true;
+        discardStartup();
         forgetMarks();
         // the room ends the voice with the call, and the voice's last line comes before its end
         const last = Promise.withResolvers<void>();
