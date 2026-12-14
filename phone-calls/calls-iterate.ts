@@ -47,7 +47,15 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import { openRoom, VOICES, type RoomMind, type RoomPhone, type Voice } from "./room.ts";
+import {
+  openRoom,
+  roomVoice,
+  VOICES,
+  type RoomMind,
+  type RoomPhone,
+  type Voice,
+  type VoiceChoice,
+} from "./room.ts";
 import {
   confirms,
   emailIn,
@@ -137,8 +145,8 @@ const SALES_LINES = new Set(
     .filter(Boolean),
 );
 const SALES_SOURCE = "sales-calls.md";
-/** The voice AI of a call, unless a sales line's file names another. */
-const VOICE: Voice = "voice-gemini";
+/** A sales line without an explicit voice keeps its original provider. */
+const SALES_VOICE: Voice = "voice-gemini";
 const isVoice = (name: string): name is Voice => Object.hasOwn(VOICES, name);
 type SalesRoute = {
   mode: "sales";
@@ -158,7 +166,7 @@ async function routeFor(mind: Mind, line: Line, from: string): Promise<CallRoute
   const instructions = await config.readFile(SALES_SOURCE, { commitOid: await config.tip() });
   const opening = /^## Opening\r?\n\r?\n> (.+)$/m.exec(instructions)?.[1];
   if (!opening) throw new Error(`${SALES_SOURCE} has no ## Opening blockquote`);
-  const voice = /^## Voice\r?\n\r?\n> (.+)$/m.exec(instructions)?.[1]?.trim() ?? VOICE;
+  const voice = /^## Voice\r?\n\r?\n> (.+)$/m.exec(instructions)?.[1]?.trim() ?? SALES_VOICE;
   if (!isVoice(voice))
     throw new Error(`${SALES_SOURCE} names a voice that calls have not: ${voice}`);
   return {
@@ -300,6 +308,7 @@ type ActiveCall = {
   activations: string[];
   /** This line's phone in the call's room. */
   room: RoomPhone | null;
+  choice?: VoiceChoice;
   /** How often the voice, or the phone itself, was brought back into the room. */
   reconnects: number;
   said: string[];
@@ -987,7 +996,7 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
     // a call that came in rings in the room until it is picked up; a phone that joins again is
     // back in it at once
     ringing: current.direction === "in" || resumed,
-    voice: current.sales?.voice ?? VOICE,
+    choice: current.sales ? { voice: current.sales.voice, voiceSource: "sales" } : current.choice,
     // said by the room once the person is there to hear it: a caller at once, a person this lend
     // rang after their own "hello?" (an opening said at once talked over it, 8 Dec 2026)
     ...(!resumed && current.opening && { opening: current.opening }),
@@ -1097,6 +1106,7 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
     throw new Error("The call ended before the voice was on it.");
   }
   current.room = room;
+  current.choice = room.choice;
   if (resumed && current.answeredAt !== null) room.answered();
   await briefed;
   await bringVoice(current, room, resumed, fromTheTop);
@@ -1217,6 +1227,7 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
         waitingList: { email: current.sales.waitingList.email },
       }),
     streamPath: current.agentPath,
+    ...current.choice,
     activations: current.activations,
     reportTo: current.reportTo ?? null,
     transcript,
@@ -1544,6 +1555,7 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
       ...(current.direction === "out" ? { to: current.who } : { from: current.who }),
       ...(isTest(current) && { test: true }),
       streamPath: current.agentPath,
+      ...current.choice,
     });
     // ready by the time the opening ends, and the person answers it
     if (!isSales(current)) void askAgentToGetReady(current);
@@ -1609,6 +1621,7 @@ export default async function provide(connection: { itx: Mind }) {
    *  call asks. `from`: the caller to ask about (none: anonymous). */
   const routing = async (input?: { from?: string }) => {
     const from = String(input?.from ?? "").replace(/\D/g, "");
+    let preview: Promise<VoiceChoice> | undefined;
     return await Promise.all(
       all.map(async (line) => {
         try {
@@ -1628,7 +1641,11 @@ export default async function provide(connection: { itx: Mind }) {
               route.mode === "sales"
                 ? route.opening
                 : (ANSWER_WITH[from] ?? ANSWER_WITH.default ?? "Hello."),
-            ...(route.mode === "sales" && { source: route.source, voice: route.voice }),
+            ...(route.mode === "sales"
+              ? { source: route.source, voice: route.voice, voiceSource: "sales" }
+              : route.client && /^\d{6,15}$/.test(from)
+                ? await (preview ??= roomVoice(connection.itx, "/agents/voice/" + route.client))
+                : {}),
           };
         } catch (error) {
           return { line: line.number, ready: line.ready, error: String(error).slice(0, 300) };
@@ -1642,7 +1659,7 @@ export default async function provide(connection: { itx: Mind }) {
     routing,
     async salesPolicy() {
       const sales = (await routing()).flatMap((line) =>
-        "mode" in line && line.mode === "sales" ? [line] : [],
+        "source" in line && line.mode === "sales" ? [line] : [],
       );
       if (sales.length === 0) return null;
       const commitOid = await connection.itx.repos.get("/repos/config").tip();
@@ -1698,6 +1715,7 @@ export default async function provide(connection: { itx: Mind }) {
             with: active.who,
             answered: active.answeredAt !== null,
             streamPath: active.agentPath,
+            ...active.choice,
             transcript: active.said.slice(),
           }
         : null;

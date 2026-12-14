@@ -126,9 +126,15 @@ A note for a caller's next call is kv `phone-calls/answer/<digits>` (else WhatsA
 `reason` when the call was turned away), `call-answered` and `call-ended`, the WhatsApp lend's
 payloads (`metrics.bridge` counts 20 ms frames), each with `line`: the lend's number the call is on.
 
+Ordinary calls use the room's default voice, the same as adding a voice agent in that room.
+The choice stays with the call through reconnects. For rooms without a supported default or
+where the lookup takes over a second, the fallback is `voice-openai`. Use `routing({ from })`
+to preview an existing caller's room. The chosen `voice` and `voiceSource` appear on the live
+status and the answered and ended events.
+
 **A sales line** (`calls-iterate.ts`, a line named in `PHONE_CALLS_SALES_LINE`; its instructions are `sales-calls.md` of the mind's config repo) has no
 general agent. That file names the line's voice AI as its `## Voice` (a blockquote line, as its
-`## Opening` is: `> voice-openai`); with none named it is `voice-gemini`, as on every other call.
+`## Opening` is: `> voice-openai`); with none named it keeps `voice-gemini`.
 Its voice can only delegate what the caller said, which the lend treats as data. Words with an
 address in them, and a yes to an address that the voice has just read back, are about the waiting
 list: the lend notes one email address for the call (at most 3 changes, the last one stands) and

@@ -52,7 +52,8 @@ const samples = (...bytes: number[]) => Buffer.from(bytes).toString("base64");
 const moment = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 try {
-  const rooms = pretendRoomMind();
+  let preferred = "voice-openai";
+  const rooms = pretendRoomMind(async () => preferred);
   const mind = rooms.mind;
   const mails: Record<string, string>[] = [];
   const api = {
@@ -63,6 +64,11 @@ try {
   const bridge = await provide({ itx: api as never });
   await until("registered", () => bridge.lines().every((each) => each.ready));
   const room = `/agents/voice/phone-${member}`;
+  const preview = (await bridge.routing({ from: "+" + member }))[0]!;
+  assert.ok(
+    "voice" in preview && preview.voice === "voice-openai" && preview.voiceSource === "room",
+  );
+  assert.equal(rooms.sockets().length, 0);
   const on = (type: string) => mind.events.filter((e) => e.path === room && e.type === type);
   const phones = (state: string) =>
     on("call/phone-changed").filter((e) => e.payload.state === state);
@@ -84,7 +90,9 @@ try {
     ["in", `+${member}`, "Hello Sam."],
   );
   const asked = on("voice/session-requested")[0]!.payload;
-  assert.equal(asked.facet, "voice-gemini");
+  assert.equal(asked.facet, "voice-openai");
+  assert.equal(bridge.status()?.voiceSource, "room");
+  assert.equal(bridge.status()?.voice, "voice-openai");
   assert.match(asked.instructions, /rang this mind's phone number/);
   assert.deepEqual(rooms.created, [room], "the caller's agent is started once");
   await until("the call is up", () => bridge.status()?.answered);
@@ -113,7 +121,7 @@ try {
   // SOMEONE ON THE CALL HANGS THE PHONE UP (a member on the call's page, or the voice agent after
   // the goodbyes, which ends the call): the line hangs up, and what was said is the call's record.
   rooms.said(room, { actor: `phone:${String(phone.leg)}`, name: `+${member}` }, "Is anyone there?");
-  rooms.said(room, { actor: "agent:voice-gemini", name: "voice-gemini" }, "Yes, hello.", true);
+  rooms.said(room, { actor: "agent:voice-openai", name: "voice-openai" }, "Yes, hello.", true);
   mind.say(room, [
     { type: "call/phone-changed", payload: { leg: phone.leg, state: "ended", why: "hangup" } },
   ]);
@@ -121,9 +129,12 @@ try {
   for (const wait of mind.waits) wait.answer();
   assert.equal(ended()[0]!.payload.transcript, "Person: Is anyone there?\nVoice: Yes, hello.");
   assert.equal(ended()[0]!.payload.streamPath, room);
+  assert.equal(ended()[0]!.payload.voice, "voice-openai");
+  assert.equal(ended()[0]!.payload.voiceSource, "room");
 
   // A VOICE THAT FAILS MID-CALL is brought back and apologises. Nobody had said anything, so it
   // says the opening again. A voice that someone on the call ended stays ended, and the call up.
+  preferred = "voice-gemini";
   lineSays({ event: "incoming", callId: "in-2", number: member });
   await until("the second call is up", () => {
     const status = bridge.status();
@@ -140,6 +151,8 @@ try {
 
   // THE ROOM LOSES THE PHONE (its socket closed and the room ended it): the phone joins again
   // with no opening, its stream starts at once, and the voice comes back with it.
+  // A change during the call should only affect the NEXT call.
+  preferred = "voice-openai";
   const lost = phones("ringing").at(-1)!.payload.leg;
   mind.say(room, [
     { type: "call/phone-changed", payload: { leg: lost, state: "ended", why: "closed (1006)" } },
@@ -157,6 +170,12 @@ try {
   );
   assert.ok(rooms.sockets().at(-1) !== rooms.sockets().at(-2));
   await until("the voice apologises again", () => on("voice/say").length === 2);
+  assert.deepEqual(
+    on("voice/session-requested")
+      .slice(1)
+      .map((e) => e.payload.facet),
+    ["voice-gemini", "voice-gemini", "voice-gemini"],
+  );
   // the agent has each call's brief once, and a short note each time something came back
   const notes = on("events.iterate.com/agent/context-added").map((e) => String(e.payload.content));
   assert.equal(notes.filter((note) => note.startsWith("[call brief")).length, 2);
@@ -172,6 +191,7 @@ try {
     phones("ringing").some((e) => e.payload.direction === "out"),
   );
   assert.equal(phones("dialing")[0]!.payload.opening, "Hello Sam, a word.");
+  assert.equal(bridge.status()?.voice, "voice-openai");
   await until("its stream starts", () =>
     rooms
       .sockets()
@@ -186,8 +206,11 @@ try {
   const facts = (type: string, from: string) =>
     mind.events.filter((e) => e.type === `phone-calls/${type}` && e.payload.from === `+${from}`);
   for (const caller of [stranger, testLine]) {
+    preferred = "unsupported-voice";
     lineSays({ event: "incoming", callId: `in-${caller}`, number: caller });
     await until("the stranger's call is up", () => bridge.status()?.answered);
+    assert.equal(bridge.status()?.voice, "voice-openai");
+    assert.equal(bridge.status()?.voiceSource, "fallback");
     await end();
     await until("the message is mailed", () => mails.some((mail) => mail.subject.includes(caller)));
   }

@@ -66,6 +66,7 @@ type Subscription = { [Symbol.dispose](): void };
 
 /** A context of the mind's, as much of it as a room's phone uses. */
 export type RoomContext = {
+  facets: { get(name: "call"): { defaultVoice(): Promise<unknown> } };
   append(...events: RoomEvent[]): Promise<unknown>;
   subscribe(input: {
     name: string;
@@ -85,6 +86,28 @@ export type RoomMind = {
     phoneLeg(input: { callPath: string; leg: string; audio?: string }): Promise<{ wsUrl: string }>;
   };
 };
+
+export type VoiceChoice = { voice: Voice; voiceSource: "room" | "sales" | "fallback" };
+
+/** A phone asks for the same provider as the room's Add voice agent control.
+ *  The room owns the particular voice and style. Bound the wait for old minds
+ *  without the method, and never use an unknown facet to answer a delegation. */
+export async function roomVoice(mind: RoomMind, path: string): Promise<VoiceChoice> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const choice = await Promise.race([
+      mind.cd(path).facets.get("call").defaultVoice(),
+      new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), 1000))),
+    ]);
+    if (choice === "voice-openai" || choice === "voice-gemini")
+      return { voice: choice, voiceSource: "room" };
+  } catch {
+    // A voice preference lookup must not prevent the phone from being answered.
+  } finally {
+    clearTimeout(timer);
+  }
+  return { voice: "voice-openai", voiceSource: "fallback" };
+}
 
 /** What the room says to the line. */
 export type RoomHooks = {
@@ -110,6 +133,7 @@ export type RoomHooks = {
 };
 
 export type RoomPhone = {
+  readonly choice: VoiceChoice;
   /** The phone's id in the room. */
   readonly leg: string;
   /** Every voice session this phone's call asked for and got, in order. */
@@ -161,14 +185,14 @@ export async function openRoom(
     number: string;
     direction: "in" | "out";
     ringing: boolean;
-    /** The voice AI on the call. */
-    voice: Voice;
+    /** A sales policy or a selection kept across a reconnect. */
+    choice?: VoiceChoice;
     opening?: string;
     hooks: RoomHooks;
   },
 ): Promise<RoomPhone> {
   const { path, number, direction, hooks } = options;
-  const voiceAi = options.voice;
+  let voiceAi: Voice;
   const leg = `line-${randomUUID().slice(0, 12)}`;
   const streamId = `stream-${leg}`;
   const sessions: string[] = [];
@@ -385,7 +409,11 @@ export async function openRoom(
     wsUrl: (await link.stdlib.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl,
     at: Date.now(),
   };
+  // phoneLeg installs the call facet. Read its preference while subscribing.
+  const picking = options.choice ?? roomVoice(link, path);
   let subscription = await subscribe();
+  const choice = await picking;
+  voiceAi = choice.voice;
   await say(options.ringing ? "ringing" : "dialing", {
     ...(options.opening && { opening: options.opening }),
   });
@@ -399,6 +427,7 @@ export async function openRoom(
 
   return {
     leg,
+    choice,
     sessions,
     stats,
     async voice(instructions, timeoutMs) {

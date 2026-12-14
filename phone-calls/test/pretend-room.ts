@@ -48,7 +48,7 @@ export class PretendSocket {
   }
 }
 
-export function pretendRoomMind() {
+export function pretendRoomMind(defaultVoice: () => Promise<unknown> = async () => "voice-gemini") {
   const mind = pretendMind();
   (globalThis as { WebSocket: unknown }).WebSocket = PretendSocket;
   PretendSocket.all = [];
@@ -83,6 +83,7 @@ export function pretendRoomMind() {
       type Event = Parameters<typeof context.append>[0];
       return {
         ...context,
+        facets: { get: () => ({ defaultVoice }) },
         append: async (...events: Event[]) => {
           const appended = [];
           for (const event of events) {
