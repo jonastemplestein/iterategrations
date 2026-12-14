@@ -452,6 +452,7 @@ func (s *server) up(lc *liveCall, med *diago.DialogMedia) error {
 	if err != nil {
 		return err
 	}
+	lc.voice.answered(time.Now())
 	lc.accepted.Store(true)
 	s.emit(map[string]any{"event": "answered", "callId": lc.id})
 	go s.sendLoop(lc, writer)
@@ -525,13 +526,16 @@ func (s *server) sendLoop(lc *liveCall, writer *diago.DTMFWriter) {
 			}
 		}
 		frame := lc.voice.readFrame()
+		queued := frame != nil
 		if frame == nil {
 			frame = silence
 		}
 		for i, sample := range down.process(frame) {
 			payload[i] = alawEncode(sample)
 		}
-		if _, err := writer.Write(payload); err != nil {
+		_, err := writer.Write(payload)
+		lc.voice.wrote(time.Now(), queued, err)
+		if err != nil {
 			if !lc.ended.Load() {
 				s.log.Warn().Err(err).Str("call_id", lc.id).Msg("audio to the line failed")
 			}
@@ -561,6 +565,8 @@ func (s *server) receiveLoop(lc *liveCall, med *diago.DialogMedia) {
 		if n == 0 {
 			continue
 		}
+		h := reader.PacketHeader
+		lc.voice.received(time.Now(), h.SSRC, h.SequenceNumber, n, h.PayloadType == media.CodecAudioAlaw.PayloadType)
 		if pt := reader.PacketHeader.PayloadType; pt != media.CodecAudioAlaw.PayloadType {
 			s.log.Debug().Uint8("payload_type", pt).Str("call_id", lc.id).Msg("a packet that is not A-law (a key pressed?)")
 			continue

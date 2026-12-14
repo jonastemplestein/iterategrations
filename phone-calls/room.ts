@@ -132,6 +132,28 @@ export type RoomHooks = {
   ended(why: string): void;
 };
 
+// Per room attachment. All times are monotonic offsets from openRoom entry.
+function legMetrics() {
+  return {
+    attempts: 0,
+    openMs: null as number | null,
+    answerMs: null as number | null,
+    startMs: null as number | null,
+    firstMicMs: null as number | null,
+    firstSentMs: null as number | null,
+    firstSpeakerMs: null as number | null,
+    firstDropMs: null as number | null,
+    lastDropMs: null as number | null,
+    maxDropRun: 0,
+    peakBufferedBytes: 0,
+    beforeAnswer: 0,
+    beforeOpen: 0,
+    disconnected: 0,
+    backlog: 0,
+    sendErrors: 0,
+  };
+}
+
 export type RoomPhone = {
   readonly choice: VoiceChoice;
   /** The phone's id in the room. */
@@ -144,6 +166,7 @@ export type RoomPhone = {
     speakerChunks: number;
     speakerMs: number;
     socketDrops: number;
+    media: ReturnType<typeof legMetrics>;
   };
   /** Asks for the voice AI and answers once it is on the call. `instructions`: what this call is. */
   voice(instructions: string | undefined, timeoutMs: number): Promise<void>;
@@ -196,7 +219,12 @@ export async function openRoom(
   const leg = `line-${randomUUID().slice(0, 12)}`;
   const streamId = `stream-${leg}`;
   const sessions: string[] = [];
+  const origin = performance.now();
+  const elapsed = () => Math.round(performance.now() - origin);
+  const media = legMetrics();
+  let dropRun = 0;
   const stats = {
+    media,
     micFramesSent: 0,
     micFramesDropped: 0,
     speakerChunks: 0,
@@ -220,12 +248,15 @@ export async function openRoom(
   const send = (message: Record<string, unknown>) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   };
-  const sendStart = () =>
+  const sendStart = () => {
+    if (socket?.readyState !== WebSocket.OPEN) return;
     send({
       event: "start",
       stream_id: streamId,
       start: { media_format: { encoding: "L16", sample_rate: 16000, channels: 1 } },
     });
+    media.startMs ??= elapsed();
+  };
   /** The phone, said on the room's log. */
   const say = (state: "dialing" | "ringing" | "ended", more: Record<string, unknown> = {}) =>
     link.cd(path).append({
@@ -264,6 +295,7 @@ export async function openRoom(
     if (message.event === "media" && typeof message.media?.payload === "string") {
       const pcm = swapped(message.media.payload);
       const ms = pcm.length / BYTES_PER_MS;
+      media.firstSpeakerMs ??= elapsed();
       stats.speakerChunks += 1;
       stats.speakerMs += ms;
       playsUntil = Math.max(Date.now(), playsUntil) + ms;
@@ -302,6 +334,7 @@ export async function openRoom(
     for (let attempt = 0; attempt < SOCKET_TRIES && !over; attempt++) {
       if (attempt > 0) await pause(SOCKET_RETRY_MS * attempt);
       try {
+        media.attempts += 1;
         const opened = new WebSocket(await addressNow());
         await new Promise<void>((resolve, reject) => {
           opened.onopen = () => resolve();
@@ -326,6 +359,7 @@ export async function openRoom(
           );
         };
         socket = opened;
+        media.openMs ??= elapsed();
         if (started) sendStart();
         return;
       } catch (error) {
@@ -463,25 +497,42 @@ export async function openRoom(
       takeSocket();
     },
     answered() {
+      media.answerMs ??= elapsed();
       started = true;
       sendStart();
     },
     mic(pcm) {
-      if (
-        !started ||
-        socket?.readyState !== WebSocket.OPEN ||
-        socket.bufferedAmount > SOCKET_BACKLOG_BYTES
-      ) {
-        stats.micFramesDropped += 1;
+      media.firstMicMs ??= elapsed();
+      const buffered = socket?.bufferedAmount ?? 0;
+      media.peakBufferedBytes = Math.max(media.peakBufferedBytes, buffered);
+      if (!started || socket?.readyState !== WebSocket.OPEN || buffered > SOCKET_BACKLOG_BYTES) {
+        if (!started) media.beforeAnswer++;
+        else if (socket?.readyState !== WebSocket.OPEN) {
+          if (media.openMs === null) media.beforeOpen++;
+          else media.disconnected++;
+        } else media.backlog++;
+        const at = elapsed();
+        media.firstDropMs ??= at;
+        media.lastDropMs = at;
+        media.maxDropRun = Math.max(media.maxDropRun, ++dropRun);
+        stats.micFramesDropped++;
         return;
       }
+      dropRun = 0;
       chunk += 1;
-      send({
-        event: "media",
-        stream_id: streamId,
-        media: { track: "inbound", chunk: String(chunk), payload: swapped(pcm).toString("base64") },
-      });
-      stats.micFramesSent += 1;
+      const payload = swapped(pcm).toString("base64");
+      try {
+        send({
+          event: "media",
+          stream_id: streamId,
+          media: { track: "inbound", chunk: String(chunk), payload },
+        });
+      } catch (error) {
+        media.sendErrors++;
+        throw error;
+      }
+      media.firstSentMs ??= elapsed();
+      stats.micFramesSent++;
     },
     async say(text) {
       await link.cd(path).append({ type: SAY, payload: { text } });

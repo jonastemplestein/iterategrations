@@ -247,6 +247,8 @@ type CallMetrics = {
   micFramesSent: number;
   micFramesDropped: number;
   micFramesFailed: number;
+  micFramesWithoutRoom: number;
+  mediaLegs: RoomPhone["stats"]["media"][];
   speakerChunks: number;
   speakerMs: number;
   voiceEnds: string[];
@@ -254,7 +256,7 @@ type CallMetrics = {
   bridge: Record<string, number> | null;
   /** Times the lend's link to the mind was lost mid-call and the call carried over to the new one. */
   linkMoves: number;
-  /** Times the room's code was replaced under the call (a deploy), and the phone joined it again. */
+  /** Unexpected established room socket closures, regardless of cause. */
   roomResets: number;
 };
 
@@ -785,6 +787,8 @@ const newCall = (
     micFramesSent: 0,
     micFramesDropped: 0,
     micFramesFailed: 0,
+    micFramesWithoutRoom: 0,
+    mediaLegs: [],
     speakerChunks: 0,
     speakerMs: 0,
     voiceEnds: [],
@@ -940,6 +944,8 @@ function carryOver(mind: Mind): void {
 }
 
 const addStats = (current: ActiveCall, ended: RoomPhone) => {
+  current.metrics.mediaLegs.push({ ...ended.stats.media });
+  current.metrics.micFramesFailed += ended.stats.media.sendErrors;
   current.metrics.micFramesSent += ended.stats.micFramesSent;
   current.metrics.micFramesDropped += ended.stats.micFramesDropped;
   current.metrics.speakerChunks += ended.stats.speakerChunks;
@@ -1494,7 +1500,8 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
   const current = active?.line === line ? active : null;
   if (event.event === "mic") {
     if (!event.pcm || !current) return;
-    current.room?.mic(event.pcm);
+    if (current.room) current.room.mic(event.pcm);
+    else current.metrics.micFramesWithoutRoom++;
     if (soundLevel(event.pcm) > PERSON_SOUND_LEVEL)
       current.spokeAt = current.personHeardAt = Date.now();
     return;

@@ -21,6 +21,7 @@ const (
 // voiceStats is what the queue saw of one call, for the call's report. The fields are the WhatsApp
 // bridge's; a frame here is 20 ms (FrameMs says so), not WhatsApp's 60.
 type voiceStats struct {
+	transportStats
 	FrameMs int `json:"frameMs"`
 	// FramesPlayed and FramesHeard count frames: said to the person, and heard from them.
 	FramesPlayed int `json:"framesPlayed"`
@@ -36,6 +37,7 @@ type voiceStats struct {
 // voiceQueue is what the parent has sent to say and the line has not yet played, at 16 kHz. With
 // nothing to play, readFrame answers nil and the line sends silence.
 type voiceQueue struct {
+	clock       transportClock
 	mu          sync.Mutex
 	samples     []int16
 	playing     bool      // false while an answer's first frames gather

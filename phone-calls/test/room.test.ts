@@ -5,6 +5,13 @@ import { promisify } from "node:util";
 
 if (process.env.VITEST) {
   const { test } = await import("vite-plus/test");
+  test("the call report separates an unopened room from a stalled socket", async () => {
+    await promisify(execFile)(
+      process.execPath,
+      [fileURLToPath(new URL("./media-metrics.mjs", import.meta.url))],
+      { timeout: 4_000 },
+    );
+  });
   test("a call on a default line is a phone in the caller's room", async () => {
     const { stdout } = await promisify(execFile)(
       process.execPath,
