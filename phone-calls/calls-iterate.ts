@@ -53,6 +53,7 @@ import {
   VOICES,
   type RoomMind,
   type RoomPhone,
+  type RoomSetup,
   type Voice,
   type VoiceChoice,
 } from "./room.ts";
@@ -242,6 +243,7 @@ type CallInput = {
 
 /** What one call measured (whatsapp-calls/calls.ts's CallMetrics). */
 type CallMetrics = {
+  roomSetups: RoomSetup[];
   voiceReadyMs: number[];
   ringMs: number | null;
   micFramesSent: number;
@@ -316,6 +318,7 @@ type ActiveCall = {
   said: string[];
   metrics: CallMetrics;
   over: boolean;
+  lifetime: AbortController;
   placed: PromiseWithResolvers<Placed> | null;
   noted: Promise<void> | null;
   /** THE GOODBYE BACKSTOP's state: whether the latest thing each side said was a goodbye, when the
@@ -782,6 +785,7 @@ const newCall = (
   reconnects: 0,
   said: [],
   metrics: {
+    roomSetups: [],
     voiceReadyMs: [],
     ringMs: null,
     micFramesSent: 0,
@@ -797,6 +801,7 @@ const newCall = (
     roomResets: 0,
   },
   over: false,
+  lifetime: new AbortController(),
   placed: null,
   noted: null,
   personSaidBye: false,
@@ -995,7 +1000,11 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
   briefed.catch(() => undefined); // awaited below, once the phone is in the room
   let room: RoomPhone | null = null;
   const mine = () => room !== null && current.room === room && !current.over;
+  const setup: RoomSetup = {};
+  current.metrics.roomSetups.push(setup);
   room = await openRoom(itx ?? mind, {
+    signal: current.lifetime.signal,
+    setup,
     path,
     number: current.who,
     direction: current.direction,
@@ -1200,6 +1209,7 @@ function briefFor(current: ActiveCall): string {
 async function finished(current: ActiveCall, reason: string, answered: boolean): Promise<void> {
   if (current.over) return;
   current.over = true;
+  current.lifetime.abort();
   if (current.byeTimer) clearTimeout(current.byeTimer);
   if (current.limitWatch) clearInterval(current.limitWatch);
   current.limitWatch = null;
@@ -1461,6 +1471,7 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
   current.ringingAt = Date.now();
   active = current; // before any await: a second call is turned away
   const elsewhere = await busyElsewhere(mind);
+  if (current.over) return;
   if (elsewhere) {
     active = null;
     return turnAway(elsewhere);
@@ -1485,9 +1496,18 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
     answering: true,
     ...(current.sales && { mode: "sales", promptCommit: current.sales.commitOid }),
   });
+  // Include all setup RPCs in the budget. A late completion cannot pick up
+  // a cancelled call, and the next caller must be able to take this line.
+  if (current.over) return;
+  const deadline = setTimeout(() => {
+    if (current.over || current.answeredAt !== null) return;
+    tell(line, { reject: callId });
+    void finished(current, "the call room did not become ready in time", false);
+  }, VOICE_READY_TIMEOUT_MS);
   try {
     await connectRoom(mind, current, false);
   } catch (error) {
+    if (current.over) return;
     tell(line, { reject: callId });
     await finished(
       current,
@@ -1495,7 +1515,10 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
       false,
     );
     return;
+  } finally {
+    clearTimeout(deadline);
   }
+  if (current.over) return;
   tell(line, { answer: callId });
   setTimeout(() => {
     if (current.over || current.answeredAt !== null) return;

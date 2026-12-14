@@ -5,6 +5,13 @@ import { promisify } from "node:util";
 
 if (process.env.VITEST) {
   const { test } = await import("vite-plus/test");
+  test("slow address and subscription do not block the voice or announce a cancelled call", async () => {
+    await promisify(execFile)(
+      process.execPath,
+      [fileURLToPath(new URL("./room-startup.mjs", import.meta.url))],
+      { timeout: 5000 },
+    );
+  }, 6000);
   test("the call report separates an unopened room from a stalled socket", async () => {
     await promisify(execFile)(
       process.execPath,

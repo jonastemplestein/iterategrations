@@ -160,6 +160,14 @@ function legMetrics() {
   };
 }
 
+/** Setup times survive even a call cancelled before the phone attaches. */
+export type RoomSetup = Partial<
+  Record<
+    "addressMs" | "subscriptionMs" | "announcedMs" | "retryMs" | "pollMs" | "voiceRequestedMs",
+    number
+  >
+>;
+
 export type RoomPhone = {
   readonly choice: VoiceChoice;
   /** The phone's id in the room. */
@@ -218,6 +226,8 @@ export async function openRoom(
     choice?: VoiceChoice;
     opening?: string;
     hooks: RoomHooks;
+    signal?: AbortSignal;
+    setup?: RoomSetup;
   },
 ): Promise<RoomPhone> {
   const { path, number, direction, hooks } = options;
@@ -494,19 +504,107 @@ export async function openRoom(
       },
     });
 
-  // The call's processors before the phone is said: they read the log from where they start.
-  address = {
-    wsUrl: (await link.stdlib.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl,
-    at: Date.now(),
+  const setup = options.setup ?? {};
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  // Minting a socket address for the SAME leg is safe to repeat. Never
+  // retry the phone announcement, a dial or the voice request.
+  const mint = async () =>
+    (await link.stdlib.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const first = mint();
+  try {
+    const retry = new Promise<string>((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (signal?.aborted) return reject(signal.reason);
+        setup.retryMs = elapsed();
+        void mint().then(resolve, reject);
+      }, 1500);
+    });
+    const wsUrl = await Promise.race([first, retry]);
+    signal?.throwIfAborted();
+    address = { wsUrl, at: Date.now() };
+    setup.addressMs = elapsed();
+  } finally {
+    clearTimeout(timer);
+  }
+  let subscription: Subscription | undefined;
+  const release = () => {
+    try {
+      subscription?.[Symbol.dispose]();
+    } catch {
+      // The old link may have gone away.
+    }
+    subscription = undefined;
   };
-  // phoneLeg installs the call facet. Read its preference while subscribing.
-  const picking = options.choice ?? roomVoice(link, path);
-  let subscription = await subscribe();
-  const choice = await picking;
-  voiceAi = choice.voice;
-  await say(options.ringing ? "ringing" : "dialing", {
-    ...(options.opening && { opening: options.opening }),
-  });
+  let generation = 0;
+  const retire = () => {
+    generation++;
+    release();
+  };
+  const subscribed = subscribe()
+    .then((handle) => {
+      if (generation || over || signal?.aborted) {
+        handle[Symbol.dispose]();
+        return;
+      }
+      subscription = handle;
+      setup.subscriptionMs = elapsed();
+    })
+    .catch(() => {
+      /* read the log while the callback is unavailable */
+    });
+  // A slow callback registration must not keep a real phone ringing.
+  // Its durable cursor starts at THIS phone, never at an old conversation.
+  const follow = async (after: number) => {
+    while (!generation && !over) {
+      const ready = !!subscription;
+      const read = await link.cd(path).readEvents(after, 200);
+      if (generation || over) return;
+      deliver(read.events);
+      after = read.scannedThroughOffset;
+      if (!read.atHead) continue;
+      if (ready) {
+        const buffered = held;
+        held = null;
+        if (buffered) deliver(buffered);
+        return;
+      }
+      await pause(120);
+    }
+  };
+  let choice: VoiceChoice;
+  try {
+    [choice] = await Promise.all([
+      options.choice ?? roomVoice(link, path),
+      Promise.race([subscribed, pause(350)]),
+    ]);
+    signal?.throwIfAborted();
+    voiceAi = choice.voice;
+    if (!subscription) held = [];
+    const written = await say(options.ringing ? "ringing" : "dialing", {
+      ...(options.opening && { opening: options.opening }),
+    });
+    setup.announcedMs = elapsed();
+    if (signal?.aborted) {
+      await say("ended", { why: "cancelled during setup" });
+      signal.throwIfAborted();
+    }
+    if (held) {
+      const offset = Array.isArray(written) ? written[0]?.offset : undefined;
+      if (!Number.isSafeInteger(offset)) {
+        await say("ended", { why: "no phone log cursor" });
+        throw new Error("the room returned no phone log cursor");
+      }
+      setup.pollMs = elapsed();
+      void follow(offset).catch(() => {
+        if (!generation && !over) lost("the room log could not be read", false);
+      });
+    }
+  } catch (error) {
+    retire();
+    throw error;
+  }
   /** The socket, without waiting for it: the voice comes on the call meanwhile. A socket that the
    *  room never takes is the phone lost. */
   const takeSocket = () =>
@@ -537,6 +635,7 @@ export async function openRoom(
         timeoutMs,
       );
       try {
+        setup.voiceRequestedMs = elapsed();
         await link.cd(path).append({
           type: SESSION_REQUESTED,
           payload: { facet: voiceAi, ...(instructions && { instructions }) },
@@ -596,22 +695,16 @@ export async function openRoom(
         socket = null;
         await Promise.race([last.promise, pause(LAST_WORDS_MS)]);
       }
-      try {
-        subscription[Symbol.dispose]();
-      } catch {
-        // the link, and its subscription with it, may be gone
-      }
+      retire();
     },
     async moveTo(next) {
-      try {
-        subscription[Symbol.dispose]();
-      } catch {
-        // the old link is gone, and its subscription with it
-      }
+      retire();
       link = next;
       held = [];
       try {
-        subscription = await subscribe();
+        const moved = await subscribe();
+        if (over) return moved[Symbol.dispose]();
+        subscription = moved;
         // what was written while the link was down is in the log, after the last event read
         if (lastOffset === undefined) return;
         let after = lastOffset;
