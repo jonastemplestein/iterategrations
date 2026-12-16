@@ -509,8 +509,7 @@ export async function openRoom(
   signal?.throwIfAborted();
   // Minting a socket address for the SAME leg is safe to repeat. Never
   // retry the phone announcement, a dial or the voice request.
-  const mint = async () =>
-    (await link.calls.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
+  const mint = async () => (await link.calls.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const first = mint();
   try {
