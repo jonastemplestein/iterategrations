@@ -1,6 +1,6 @@
 // calls.test.ts — the phone lend over a pretend `jeeves-phone serve` (fake-bridge.mjs) and a
 // pretend mind: a caller the line does not vouch for, and a stranger, are turned away; a known
-// caller gets its voice call first, a press on that caller's own voice device (provisioned once),
+// caller gets its voice call first, a press on that caller's own voice gadget (provisioned once),
 // and is picked up only then, with that caller's greeting and a
 // brief that says the caller is unverified; a note in kv (the phone's, else WhatsApp's) changes
 // the greeting; nothing is picked up or placed while a WhatsApp call is in progress; a placed call
@@ -44,8 +44,8 @@ test("phone calls in and out, with an unverified caller ID and one call at a tim
   const mind = pretendMind();
   const { default: provide } = await import("../calls.ts");
   const lent = await provide({ itx: mind.itx as never });
-  // the device of each person the lend answers is provisioned when it starts, before any call
-  await until("the answered people's devices", () => mind.provisioned.length === 2);
+  // the gadget of each person the lend answers is provisioned when it starts, before any call
+  await until("the answered people's gadgets", () => mind.provisioned.length === 2);
   assert.deepEqual(mind.provisioned, ["phone-447700900001", "phone-447700900002"]);
   const recorded = (type: string) =>
     mind.events.filter((event) => event.type === `phone-calls/${type}`);
@@ -193,7 +193,7 @@ test("phone calls in and out, with an unverified caller ID and one call at a tim
   assert.equal(testEnd.payload.test, true);
   assert.equal(testEnd.payload.from, "?phonetest");
   assert.equal(mind.messages.length, 1, "a test call reports to nobody");
-  // five calls with three callers: each caller's device was provisioned once
+  // five calls with three callers: each caller's gadget was provisioned once
   assert.deepEqual(mind.provisioned, ["phone-447700900001", "phone-447700900002", "phone-test"]);
 });
 
@@ -203,7 +203,7 @@ test("a call carries over a lost link, and ends once both sides have said goodby
   await provide({ itx: first.itx as never });
   lineSays({ event: "incoming", callId: "in-7", number: "447700900001", from: "07700900001" });
   await until("the pick-up", () => bridgeHeard().find((line) => line.answer === "in-7"));
-  // the caller's device, provisioned in the test before, moved to this link with its subscription
+  // the caller's gadget, provisioned in the test before, moved to this link with its subscription
   const path = "/voice/phone-447700900001";
   assert.ok(first.subscribed.some((row) => row.path === path));
   const { activation } = first.events.findLast(

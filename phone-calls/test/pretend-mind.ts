@@ -16,7 +16,7 @@ export async function until<T>(
   throw new Error(`timed out waiting for ${what}`);
 }
 
-/** A mind whose voice app provisions devices and accepts every press a moment after it, and
+/** A mind whose voice app provisions gadgets and accepts every press a moment after it, and
  *  whose appends (each idempotency key once), kv and agent messages are kept; `whatsapp` is what
  *  itx.whatsappCalls.status() answers. */
 export function pretendMind() {
@@ -27,7 +27,7 @@ export function pretendMind() {
     /** Deliver events to the subscription on `path`, as the platform would. */
     say: (path: string, events: unknown[]) => listeners.get(path)?.(events),
     subscribed: [] as { path: string; name?: string }[],
-    /** Each `readEvents(afterOffset)` on a path: what a moved device reads of the gap. */
+    /** Each `readEvents(afterOffset)` on a path: what a moved gadget reads of the gap. */
     reads: [] as { path: string; afterOffset?: number }[],
     /** Each `waitForEvent` on a path, open until a test answers it or lets it time out. */
     waits: [] as {

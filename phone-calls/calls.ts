@@ -8,7 +8,7 @@
 // rings, from the mind's number. IN: a person this lend answers (PHONE_CALLS_ALLOWED) rings the
 // number and the call is picked up; anyone else is turned away, to the number's own fallback
 // (voicemail, or nothing). Either way the call is a voice call like any other the mind has, a
-// press on the person's own voice device, `phone-<the other person's digits>`, provisioned once
+// press on the person's own voice gadget, `phone-<the other person's digits>`, provisioned once
 // (for a person it answers, when the lend starts) and kept: its relay at `/voice/phone-<digits>`
 // and its agent at `/agents/voice/phone-<digits>`, which keeps every call with that person. The
 // person's words go up as microphone frames and the voice's answer comes back as speaker frames. The voice is on the line BEFORE the phone rings or the call
@@ -134,7 +134,7 @@ type CallMetrics = {
   linkMoves: number;
 };
 
-/** A context of the mind's, as much of it as a voice device uses. */
+/** A context of the mind's, as much of it as a voice gadget uses. */
 type VoiceContext = ReturnType<Parameters<typeof connectVoiceDevice>[0]["cd"]>;
 /** The call's agent, as `keepAgentReady` uses it. */
 type AgentContext = {
@@ -212,30 +212,30 @@ type BridgeEvent = {
 let itx: Mind | undefined;
 let active: ActiveCall | null = null;
 
-/** Each caller's voice device, provisioned once (`itx.voice.ensureVoiceDevice`) and kept: a press
+/** Each caller's voice gadget, provisioned once (`itx.voice.ensureVoiceDevice`) and kept: a press
  *  on it is one append. A refused provisioning is asked again on the next call, or on the next
  *  reconnection for a caller this lend answers (provisionAnswered). */
-const devices = new Map<string, Promise<VoiceDevice<VoiceContext>>>();
-function deviceFor(mind: Mind, client: string): Promise<VoiceDevice<VoiceContext>> {
-  let device = devices.get(client);
-  if (!device) {
+const gadgets = new Map<string, Promise<VoiceDevice<VoiceContext>>>();
+function gadgetFor(mind: Mind, client: string): Promise<VoiceDevice<VoiceContext>> {
+  let gadget = gadgets.get(client);
+  if (!gadget) {
     const connected = connectVoiceDevice(mind, { client });
-    device = connected;
-    devices.set(client, connected);
+    gadget = connected;
+    gadgets.set(client, connected);
     connected.catch(() => {
-      if (devices.get(client) === connected) devices.delete(client);
+      if (gadgets.get(client) === connected) gadgets.delete(client);
     });
   }
-  return device;
+  return gadget;
 }
 const clientFor = (current: ActiveCall) => `phone-${current.number || "test"}`;
-/** The device of each caller this lend answers is provisioned when the lend starts, not on that
+/** The gadget of each caller this lend answers is provisioned when the lend starts, not on that
  *  caller's first call: provisioning took about 4 s, which the caller heard as ringing. */
 function provisionAnswered(mind: Mind): void {
   for (const number of ALLOWED) {
     const client = `phone-${number}`;
-    if (devices.has(client)) continue;
-    deviceFor(mind, client).catch((error: unknown) =>
+    if (gadgets.has(client)) continue;
+    gadgetFor(mind, client).catch((error: unknown) =>
       console.error(`phone-calls: ${client} could not be provisioned: ${String(error)}`),
     );
   }
@@ -573,7 +573,7 @@ function soundLevel(pcm: string): number {
   return bytes.length >= 2 ? sum / (bytes.length / 2) : 0;
 }
 
-/** The lend's link to the mind was lost and `iterate provide` reconnected: each caller's device
+/** The lend's link to the mind was lost and `iterate provide` reconnected: each caller's gadget
  *  moves to the new link, the call in progress with it, so it does not go silent. Jeeves's links are
  *  dropped every few minutes (the platform Worker's isolate is shed, 2026-10-07). */
 function carryOver(mind: Mind): void {
@@ -584,15 +584,15 @@ function carryOver(mind: Mind): void {
       `phone-calls: the link was lost mid-call with ${current.who}${named(current.line)}; carrying the call over`,
     );
   }
-  for (const [client, device] of devices) {
+  for (const [client, gadget] of gadgets) {
     // a call placed meanwhile waits for the move
-    const moved = device.then(async (ready) => {
+    const moved = gadget.then(async (ready) => {
       await ready.moveTo(mind);
       return ready;
     });
-    devices.set(client, moved);
+    gadgets.set(client, moved);
     moved.catch((error: unknown) => {
-      if (devices.get(client) === moved) devices.delete(client);
+      if (gadgets.get(client) === moved) gadgets.delete(client);
       if (active && !active.over && active.voice && clientFor(active) === client) {
         console.error(
           `phone-calls: the call could not be carried over (${String(error)}); hanging up`,
@@ -615,12 +615,12 @@ const addStats = (current: ActiveCall, ended: VoiceCall) => {
  *  `resumed`: the one before it failed mid-call, and this one is told what was said. */
 async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): Promise<void> {
   const pressedAt = Date.now();
-  const device = await deviceFor(mind, clientFor(current));
-  current.agentPath = device.agentPath;
+  const gadget = await gadgetFor(mind, clientFor(current));
+  current.agentPath = gadget.agentPath;
   await current.noted;
   // the brief goes before the press: the agent reads it before the call's first hand-over. Over
-  // the newest link: the device may have waited for a move to it
-  await (itx ?? mind).cd(device.agentPath).append({
+  // the newest link: the gadget may have waited for a move to it
+  await (itx ?? mind).cd(gadget.agentPath).append({
     type: "events.iterate.com/agent/context-added",
     payload: {
       role: "user",
@@ -631,7 +631,7 @@ async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): 
   });
   const accepted = Promise.withResolvers<void>();
   let mine: VoiceCall | null = null;
-  mine = device.call({
+  mine = gadget.call({
     onSpeakerFrame: (frame) => {
       if (current.voice !== mine) return;
       // nobody is listening until the call is answered: what the voice says before is dropped

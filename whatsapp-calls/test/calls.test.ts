@@ -1,9 +1,9 @@
 // calls.test.ts — the lend over a pretend `jeeves-call serve` (fake-bridge.mjs) and a pretend
 // mind: a call from a number the lend does not answer is left ringing; a call from one it
-// answers gets its voice call first, a press on that caller's own voice device, and is picked up
+// answers gets its voice call first, a press on that caller's own voice gadget, and is picked up
 // only then, the voice saying that caller's greeting; a placed call rings once its voice is on the
 // line and reports to the agent that asked; a call that is accepted and carries no audio is rung
-// again, once, with its opening said once; each caller's device is provisioned once.
+// again, once, with its opening said once; each caller's gadget is provisioned once.
 // A real call needs a phone: the README's walkthrough.
 import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, readFileSync, existsSync } from "node:fs";
@@ -44,7 +44,7 @@ async function until<T>(what: string, look: () => T | undefined | false): Promis
   throw new Error(`timed out waiting for ${what}`);
 }
 
-/** A mind whose voice app provisions devices and accepts every press a moment after it, and
+/** A mind whose voice app provisions gadgets and accepts every press a moment after it, and
  *  whose appends and agent messages are kept. */
 function pretendMind() {
   const listeners = new Map<string, (events: unknown[]) => void>();
@@ -114,8 +114,8 @@ test("calls in and out: an unknown caller is left ringing, a known one is picked
   const mind = pretendMind();
   const { default: provide } = await import("../calls.ts");
   const lent = await provide({ itx: mind.itx as never });
-  // the device of each person the lend answers is provisioned when it starts, before any call
-  await until("the answered people's devices", () => mind.provisioned.length === 2);
+  // the gadget of each person the lend answers is provisioned when it starts, before any call
+  await until("the answered people's gadgets", () => mind.provisioned.length === 2);
   assert.deepEqual(mind.provisioned, ["whatsapp-447700900001", "whatsapp-447700900002"]);
   const recorded = (type: string) =>
     mind.events.filter((event) => event.type === `whatsapp-calls/${type}`);
@@ -221,7 +221,11 @@ test("calls in and out: an unknown caller is left ringing, a known one is picked
 
   // a call that is accepted and carries no audio: rung again by a fresh device, said to once
   whatsappSays({ fake: "no-audio" });
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  // The replacement bridge must consume the control line before the next call.
+  await until("the fake bridge to arm the silent call", () => {
+    const state = readFileSync(control + ".state", "utf8");
+    return state && JSON.parse(state).noAudio;
+  });
   const again = await lent.call({ to: "+44 7700 900001", opening: "Good evening, sir." });
   assert.equal(again.callId, "out-2");
   await until("the second ring's answer", () => spoken().length === 5);
@@ -233,6 +237,6 @@ test("calls in and out: an unknown caller is left ringing, a known one is picked
   const last = await until("the retried call's end", () => recorded("call-ended")[4]);
   assert.equal(last.payload.redialled, true);
   assert.equal(last.payload.answered, true);
-  // five calls with two people: each person's device was provisioned once
+  // five calls with two people: each person's gadget was provisioned once
   assert.deepEqual(mind.provisioned, ["whatsapp-447700900001", "whatsapp-447700900002"]);
 });

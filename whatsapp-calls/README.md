@@ -8,7 +8,7 @@ the mind's own WhatsApp account:
 - **In**: a person the lend answers rings the account, and the call is picked up.
 
 Either way the call is one of the mind's voice calls, the same as its voice app's: a press on
-the person's own voice device, `whatsapp-<the other person's digits>`, which the lend provisions once
+the person's own voice gadget, `whatsapp-<the other person's digits>`, which the lend provisions once
 (`itx.voice.ensureVoiceDevice`) and keeps. For a person the lend answers, it does so when it starts,
 so their first call does not wait for it. Its relay is at `/voice/whatsapp-<digits>` and its agent
 at `/agents/voice/whatsapp-<digits>`, which keeps every call with that person (`streamPath` in what

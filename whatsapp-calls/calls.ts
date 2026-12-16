@@ -6,10 +6,10 @@
 // person's phone rings on WhatsApp. IN: a person this lend answers (WHATSAPP_CALLS_ALLOWED) rings
 // the account and the call is picked up. Either way the call is a voice call like any other the
 // mind has: this file is its client (@iterate-com/voice's call client, the voice app's own). Each
-// person is a voice device of the mind's, `whatsapp-<the other person's digits>`, provisioned
+// person is a voice gadget of the mind's, `whatsapp-<the other person's digits>`, provisioned
 // once (for a person it answers, when the lend starts) and kept: its relay at `/voice/whatsapp-<digits>` and its agent at
 // `/agents/voice/whatsapp-<digits>`, which keeps every call with that person (the number in the
-// path: a mind can tell whose phone a call's agent is on). A call is one press on the device; the
+// path: a mind can tell whose phone a call's agent is on). A call is one press on the gadget; the
 // person's words go up as microphone frames and the voice's answer comes back as speaker frames. The
 // voice is on the line BEFORE the phone rings or the call is picked up, so the person is spoken to
 // at once.
@@ -98,7 +98,7 @@ type CallMetrics = {
   bridge: Record<string, number> | null;
 };
 
-/** A context of the mind's, as much of it as a voice device uses. */
+/** A context of the mind's, as much of it as a voice gadget uses. */
 type VoiceContext = ReturnType<Parameters<typeof connectVoiceDevice>[0]["cd"]>;
 
 /** `streamPath`: the caller's agent, `/agents/voice/whatsapp-<digits>`, which keeps the call. */
@@ -152,22 +152,22 @@ type BridgeEvent = {
 let itx: Mind | undefined;
 let active: ActiveCall | null = null;
 
-/** Each caller's voice device, provisioned once (`itx.voice.ensureVoiceDevice`) and kept: a press
+/** Each caller's voice gadget, provisioned once (`itx.voice.ensureVoiceDevice`) and kept: a press
  *  on it is one append. A refused provisioning is asked again on the next call, or on the next
  *  reconnection for a person this lend answers. */
-const devices = new Map<string, Promise<VoiceDevice<VoiceContext>>>();
-function deviceFor(mind: Mind, number: string): Promise<VoiceDevice<VoiceContext>> {
+const gadgets = new Map<string, Promise<VoiceDevice<VoiceContext>>>();
+function gadgetFor(mind: Mind, number: string): Promise<VoiceDevice<VoiceContext>> {
   const client = `whatsapp-${number}`;
-  let device = devices.get(client);
-  if (!device) {
+  let gadget = gadgets.get(client);
+  if (!gadget) {
     const connected = connectVoiceDevice(mind, { client });
-    device = connected;
-    devices.set(client, connected);
+    gadget = connected;
+    gadgets.set(client, connected);
     connected.catch(() => {
-      if (devices.get(client) === connected) devices.delete(client);
+      if (gadgets.get(client) === connected) gadgets.delete(client);
     });
   }
-  return device;
+  return gadget;
 }
 /** serve.go's reason for ending an accepted call that carried no audio. */
 const NO_AUDIO = "answered, but no audio flowed";
@@ -296,12 +296,12 @@ const addStats = (current: ActiveCall, ended: VoiceCall) => {
  *  line. `resumed`: the one before it failed mid-call, and this one is told what was said. */
 async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): Promise<void> {
   const pressedAt = Date.now();
-  const device = await deviceFor(mind, current.number);
-  current.agentPath = device.agentPath;
+  const gadget = await gadgetFor(mind, current.number);
+  current.agentPath = gadget.agentPath;
   await current.noted;
   // the brief goes before the press: the agent reads it before the call's first hand-over. Over
-  // the newest link: the device may have waited for a move to it
-  await (itx ?? mind).cd(device.agentPath).append({
+  // the newest link: the gadget may have waited for a move to it
+  await (itx ?? mind).cd(gadget.agentPath).append({
     type: "events.iterate.com/agent/context-added",
     payload: {
       role: "user",
@@ -312,7 +312,7 @@ async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): 
   });
   const accepted = Promise.withResolvers<void>();
   let mine: VoiceCall | null = null;
-  mine = device.call({
+  mine = gadget.call({
     onSpeakerFrame: (frame) => {
       if (current.voice !== mine) return;
       // nobody is listening until the call is answered: what the voice says before is dropped
@@ -457,7 +457,7 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
       );
 }
 
-/** Ring `input.to`. The voice is connected FIRST (a press on the person's voice device, the live
+/** Ring `input.to`. The voice is connected FIRST (a press on the person's voice gadget, the live
  *  model on the line), and only then does the phone ring: the person who answers is
  *  spoken to at once. Answers once the phone is ringing; everything after (the answer, the end)
  *  is recorded on LOG_PATH and, with `reportTo`, told to that agent at the end. */
@@ -696,26 +696,26 @@ function startBridge(): void {
 export default async function provide(connection: { itx: Mind }) {
   const reconnected = itx !== undefined;
   itx = connection.itx;
-  // each caller's device moves to the new link, a call in progress with it; a call placed
+  // each caller's gadget moves to the new link, a call in progress with it; a call placed
   // meanwhile waits for the move
   if (reconnected)
-    for (const [client, device] of devices) {
-      const moved = device.then(async (ready) => {
+    for (const [client, gadget] of gadgets) {
+      const moved = gadget.then(async (ready) => {
         await ready.moveTo(connection.itx);
         return ready;
       });
-      devices.set(client, moved);
+      gadgets.set(client, moved);
       moved.catch((error: unknown) => {
         console.error(`whatsapp-calls: ${client} could not move to the new link: ${String(error)}`);
-        if (devices.get(client) === moved) devices.delete(client);
+        if (gadgets.get(client) === moved) gadgets.delete(client);
         if (active?.voice && `whatsapp-${active.number}` === client) tell({ hangup: true });
       });
     }
-  // the device of each person this lend answers is provisioned now, not on that person's first
+  // the gadget of each person this lend answers is provisioned now, not on that person's first
   // call: provisioning took about 4 s, which the person heard as ringing
   for (const number of ALLOWED)
-    if (!devices.has(`whatsapp-${number}`))
-      deviceFor(connection.itx, number).catch((error: unknown) =>
+    if (!gadgets.has(`whatsapp-${number}`))
+      gadgetFor(connection.itx, number).catch((error: unknown) =>
         console.error(
           `whatsapp-calls: whatsapp-${number} could not be provisioned: ${String(error)}`,
         ),
