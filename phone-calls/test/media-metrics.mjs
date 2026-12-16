@@ -23,16 +23,22 @@ const mind = {
     append: async () => {},
     subscribe: async () => ({ [Symbol.dispose]() {} }),
   }),
-  stdlib: { phoneLeg: async () => ({ wsUrl: "unused" }) },
+  stdlib: {
+    async phoneLeg({ audio, leg }) {
+      assert.equal(audio, "L16/16000");
+      assert.match(leg, /^line-/);
+      return { wsUrl: "unused" };
+    },
+  },
 };
-async function open(direction = "in") {
+async function open(direction = "in", hooks = { audio() {} }) {
   const room = await openRoom(mind, {
     path: "/test",
     number: "",
     direction,
     ringing: direction === "in",
     choice: { voice: "voice-gemini", voiceSource: "room" },
-    hooks: { audio() {} },
+    hooks,
   });
   await tick();
   return room;
@@ -45,6 +51,33 @@ async function connect() {
 const blank = Buffer.alloc(1920).toString("base64");
 try {
   globalThis.WebSocket = FakeSocket;
+  // An inbound line carries little-endian PCM to the adapter and L16 to the room.
+  // Equal bytes within a sample would conceal a missing or double byte swap.
+  const played = [];
+  const incoming = await open("in", { audio: (pcm, ms) => played.push([pcm, ms]) });
+  const pcm = Buffer.alloc(640);
+  const l16 = Buffer.alloc(640);
+  for (let i = 0; i < 320; i++) {
+    pcm.writeInt16LE(i - 160, 2 * i);
+    l16.writeInt16BE(i - 160, 2 * i);
+  }
+  await connect();
+  assert.equal(socket.sent.length, 0);
+  incoming.answered();
+  incoming.mic(pcm.toString("base64"));
+  assert.deepEqual(socket.sent[0].start.media_format, {
+    encoding: "L16",
+    sample_rate: 16000,
+    channels: 1,
+  });
+  const payload = l16.toString("base64");
+  assert.equal(socket.sent[1].media.payload, payload);
+  socket.onmessage({ data: JSON.stringify({ event: "media", media: { payload } }) });
+  assert.deepEqual(played, [[pcm.toString("base64"), 20]]);
+  await incoming.end("test");
+  socket.onmessage({ data: JSON.stringify({ event: "media", media: { payload } }) });
+  assert.equal(played.length, 1);
+
   const clock = globalThis.performance;
   let now = 0;
   try {
