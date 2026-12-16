@@ -23,7 +23,7 @@ const mind = {
     append: async () => {},
     subscribe: async () => ({ [Symbol.dispose]() {} }),
   }),
-  stdlib: {
+  calls: {
     async phoneLeg({ audio, leg }) {
       assert.equal(audio, "L16/16000");
       assert.match(leg, /^line-/);

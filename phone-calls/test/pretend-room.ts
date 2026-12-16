@@ -1,5 +1,5 @@
-// pretend-room.ts — a pretend mind whose calls are rooms (the mind's stdlib/media), for the
-// tests of calls-iterate.ts. On top of pretend-mind.ts: `itx.stdlib.phoneLeg`, `itx.agents.create`,
+// pretend-room.ts — a pretend mind whose calls are rooms (the mind's @repos/calls/media), for the
+// tests of calls-iterate.ts. On top of pretend-mind.ts: `itx.calls.phoneLeg`, `itx.agents.create`,
 // appends of several events with their offsets, a voice session that comes live a moment after it
 // is asked for and ends with the phone, and the sockets that phones open (a pretend WebSocket in
 // place of the global one).
@@ -66,7 +66,7 @@ export function pretendRoomMind(defaultVoice: () => Promise<unknown> = async () 
   };
   const itx = {
     ...mind.itx,
-    stdlib: {
+    calls: {
       phoneLeg: async ({ leg }: { callPath: string; leg: string; audio?: string }) => ({
         wsUrl: `wss://meet.example/ws/${leg}`,
       }),

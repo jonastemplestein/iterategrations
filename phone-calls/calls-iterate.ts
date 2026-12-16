@@ -7,7 +7,7 @@
 // and the person's phone rings, from the mind's number. IN: a person this lend answers
 // (PHONE_CALLS_ALLOWED) rings the number and the call is picked up; anyone else is turned away,
 // to the number's own fallback (voicemail, or nothing). Either way the call is a call like any
-// other the mind has: a ROOM (room.ts, the mind's stdlib/media), the context of the caller's own
+// other the mind has: a ROOM (room.ts, the mind's @repos/calls/media), the context of the caller's own
 // agent, `/agents/voice/phone-<the other person's digits>`, which keeps every call with that
 // person. This line is a phone in the room and the mind's voice AI talks on it; a member who
 // opens the room on a page hears the call, and can talk on it or hang the phone up. The voice is

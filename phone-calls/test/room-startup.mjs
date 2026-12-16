@@ -38,7 +38,7 @@ const ctx = {
 };
 const mind = {
   cd: () => ctx,
-  stdlib: {
+  calls: {
     phoneLeg: ({ leg }) => {
       legs.push(leg);
       return legs.length === 1 ? first.promise : Promise.resolve({ wsUrl: "unused" });
@@ -71,7 +71,7 @@ assert.equal(events.filter((e) => e.type === "voice/session-requested").length, 
 const stop = new AbortController();
 const pending = defer();
 const opening = openRoom(
-  { ...mind, stdlib: { phoneLeg: () => pending.promise } },
+  { ...mind, calls: { phoneLeg: () => pending.promise } },
   options(stop.signal),
 );
 stop.abort();

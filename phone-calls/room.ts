@@ -1,13 +1,13 @@
 // room.ts — A PHONE LINE AS A PHONE IN A CALL OF THE MIND'S.
 //
-// A call of an iterate mind is a ROOM (stdlib/media): a context whose call processors mix whoever
+// A call of an iterate mind is a ROOM (@repos/calls/media): a context whose call processors mix whoever
 // is on it (people on a page, a voice AI, phones), write what each person says on the context's
 // log, and show it all to a page that opens there. A phone provider in the cloud is a phone in
 // such a room: it says the phone on the log and streams the line's audio over a socket that the
 // room gives it. This file is that for a line whose bridge runs beside this process
 // (`jeeves-phone serve`), so a call on it is a call like any other the mind has:
 //
-//   itx.stdlib.phoneLeg({ callPath, leg, audio })     the room's call processors, and the address
+//   itx.calls.phoneLeg({ callPath, leg, audio })     the room's call processors, and the address
 //                                                      of the socket for this phone's audio
 //   call/phone-changed { leg, state, … }              the phone as the room shows it: dialing,
 //                                                      ringing, live, ended. `opening`: what the
@@ -28,7 +28,7 @@
 // (`clear`). So what comes from the socket is played as it comes.
 import { randomUUID } from "node:crypto";
 
-/** The voice AIs that a phone call can have (stdlib media/voices), each with the fact that answers
+/** The voice AIs that a phone call can have (@repos/calls/media/voices), each with the fact that answers
  *  what it asks. */
 export const VOICES = {
   "voice-gemini": { answer: "voice-gemini/answered" },
@@ -46,7 +46,7 @@ const SAY = "voice/say";
 /** What the socket carries both ways: 16-bit linear PCM at 16 kHz, big-endian as RFC 3551 has it. */
 const AUDIO = "L16/16000";
 const BYTES_PER_MS = 32;
-/** A socket address is good for five minutes (stdlib media/routes.ts); one kept longer than this
+/** A socket address is good for five minutes (@repos/calls/media/routes.ts); one kept longer than this
  *  is asked for again. */
 const ADDRESS_FRESH_MS = 120_000;
 /** How often, and how far apart at first, the socket is tried: the room takes it once its own
@@ -86,7 +86,7 @@ export type RoomContext = {
 /** The mind, as much of it as a room's phone uses. */
 export type RoomMind = {
   cd(path: string): RoomContext;
-  stdlib: {
+  calls: {
     phoneLeg(input: { callPath: string; leg: string; audio?: string }): Promise<{ wsUrl: string }>;
   };
 };
@@ -386,7 +386,7 @@ export async function openRoom(
     const kept = address;
     address = null;
     if (kept && Date.now() - kept.at < ADDRESS_FRESH_MS) return kept.wsUrl;
-    return (await link.stdlib.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
+    return (await link.calls.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
   };
 
   /** The phone's socket, open. The room refuses it until its own state has the phone, so the
@@ -510,7 +510,7 @@ export async function openRoom(
   // Minting a socket address for the SAME leg is safe to repeat. Never
   // retry the phone announcement, a dial or the voice request.
   const mint = async () =>
-    (await link.stdlib.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
+    (await link.calls.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const first = mint();
   try {
