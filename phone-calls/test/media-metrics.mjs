@@ -1,5 +1,6 @@
 // Run standalone with node test/media-metrics.mjs. No sockets or devices.
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 import { openRoom } from "../room.ts";
 
 let socket;
@@ -54,7 +55,10 @@ try {
   // An inbound line carries little-endian PCM to the adapter and L16 to the room.
   // Equal bytes within a sample would conceal a missing or double byte swap.
   const played = [];
-  const incoming = await open("in", { audio: (pcm, ms) => played.push([pcm, ms]) });
+  const incoming = await open("in", {
+    audio: (pcm, ms, playsUntil) => played.push([pcm, ms, playsUntil]),
+    clear() {},
+  });
   const pcm = Buffer.alloc(640);
   const l16 = Buffer.alloc(640);
   for (let i = 0; i < 320; i++) {
@@ -72,11 +76,32 @@ try {
   });
   const payload = l16.toString("base64");
   assert.equal(socket.sent[1].media.payload, payload);
-  socket.onmessage({ data: JSON.stringify({ event: "media", media: { payload } }) });
-  assert.deepEqual(played, [[pcm.toString("base64"), 20]]);
+  const receive = (event) => socket.onmessage({ data: JSON.stringify(event) });
+  const audio = { event: "media", media: { payload } };
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+  try {
+    receive(audio);
+    receive(audio);
+    assert.deepEqual(played, [
+      [pcm.toString("base64"), 20, 1_020],
+      [pcm.toString("base64"), 20, 1_040],
+    ]);
+    receive({ event: "mark", mark: "tail" });
+    mock.timers.tick(39);
+    assert.equal(socket.sent.length, 2);
+    mock.timers.tick(1);
+    assert.equal(socket.sent[2].mark, "tail");
+    receive(audio);
+    receive({ event: "mark", mark: "discarded" });
+    receive({ event: "clear" });
+    mock.timers.tick(100);
+    assert.equal(socket.sent.length, 3);
+  } finally {
+    mock.timers.reset();
+  }
   await incoming.end("test");
-  socket.onmessage({ data: JSON.stringify({ event: "media", media: { payload } }) });
-  assert.equal(played.length, 1);
+  receive(audio);
+  assert.equal(played.length, 3);
 
   const clock = globalThis.performance;
   let now = 0;

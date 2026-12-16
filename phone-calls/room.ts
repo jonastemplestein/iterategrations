@@ -115,8 +115,8 @@ export async function roomVoice(mind: RoomMind, path: string): Promise<VoiceChoi
 
 /** What the room says to the line. */
 export type RoomHooks = {
-  /** Audio for the line to play now: 16 kHz mono PCM16 little-endian, base64, and its length. */
-  audio(pcm: string, ms: number): void;
+  /** 16 kHz mono PCM16 LE, duration, and the estimated end of playout in Unix milliseconds. */
+  audio(pcm: string, ms: number, playsUntil: number): void;
   /** Drop what the line has queued: the person spoke over it. */
   clear(): void;
   /** A line of the transcript. `by`: "person" (whoever is on this phone), "voice" (the AI), or the
@@ -360,8 +360,9 @@ export async function openRoom(
       media.firstSpeakerMs ??= elapsed();
       stats.speakerChunks += 1;
       stats.speakerMs += ms;
+      // Share the same playout estimate for marks and the quiet time before hanging up.
       playsUntil = Math.max(Date.now(), playsUntil) + ms;
-      hooks.audio(pcm.toString("base64"), ms);
+      hooks.audio(pcm.toString("base64"), ms, playsUntil);
     } else if (message.event === "clear") {
       // what was queued is gone, and the marks behind it with it
       playsUntil = Date.now();

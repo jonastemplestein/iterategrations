@@ -321,20 +321,14 @@ type ActiveCall = {
   lifetime: AbortController;
   placed: PromiseWithResolvers<Placed> | null;
   noted: Promise<void> | null;
-  /** THE GOODBYE BACKSTOP's state: whether the latest thing each side said was a goodbye, when the
-   *  voice's queued answer ends, when the person last made a sound, and the pending hang-up. */
+  /** Current goodbyes, predicted end of line audio, and the pending hang-up. */
   personSaidBye: boolean;
   voiceSaidBye: boolean;
   voicePlaysUntil: number;
-  personHeardAt: number;
   byeTimer: ReturnType<typeof setTimeout> | null;
   endedAfterGoodbyes: boolean;
-  /** THE LIMITS' state: when either side last spoke (a transcript, or a sound from the person),
-   *  when the voice last said a goodbye, when the person last said anything, and the watch that
-   *  ends a silent or overlong call. */
+  /** Last transcript or sound from the caller, and the watch for silent or overlong calls. */
   spokeAt: number;
-  voiceByeAt: number;
-  personSpokeAt: number;
   limitWatch: ReturnType<typeof setInterval> | null;
 };
 
@@ -807,11 +801,8 @@ const newCall = (
   personSaidBye: false,
   voiceSaidBye: false,
   voicePlaysUntil: 0,
-  personHeardAt: 0,
   byeTimer: null,
   spokeAt: 0,
-  voiceByeAt: 0,
-  personSpokeAt: 0,
   limitWatch: null,
   endedAfterGoodbyes: false,
 });
@@ -890,37 +881,34 @@ function watchLimits(current: ActiveCall): void {
   }, 1000);
 }
 
-/** THE GOODBYE BACKSTOP. The voice's model is told to end the call itself once goodbyes are said,
- *  and sometimes does not: on 2026-10-07 it said "Bye" back and stayed on the line until the
- *  person asked it to hang up. So once the latest thing each side said is a goodbye, the call is
- *  hung up when the voice's goodbye has played and the line has been quiet for a moment. Anything
- *  else either side says calls it off; a sound from the person puts it off. */
+/** Interrupting a farewell or continuing the conversation cancels both goodbyes. */
+function cancelGoodbye(current: ActiveCall): void {
+  if (current.byeTimer) clearTimeout(current.byeTimer);
+  current.byeTimer = null;
+  current.voiceSaidBye = current.personSaidBye = false;
+}
+
 function armGoodbye(current: ActiveCall): void {
   if (current.byeTimer) clearTimeout(current.byeTimer);
   current.byeTimer = null;
-  // the voice's goodbye alone ends the call too, once the person has said nothing after it
-  const alone = () =>
-    current.voiceSaidBye && !current.personSaidBye && current.personSpokeAt < current.voiceByeAt;
   if (
-    !(current.personSaidBye || alone()) ||
     !current.voiceSaidBye ||
     current.answeredAt === null ||
-    current.over
+    current.over ||
+    current.endedAfterGoodbyes ||
+    active !== current
   )
     return;
+  // A caption can precede audio. Recheck at the deadline so later audio and
+  // sounds from the caller extend the grace period without a timer per frame.
   const grace = current.personSaidBye ? GOODBYE_GRACE_MS : VOICE_GOODBYE_ALONE_MS;
-  // from the last sound on the line either way: a goodbye is on the room's transcript a moment
-  // after it was said, and that moment is part of the quiet
-  const quietFrom = Math.max(current.voicePlaysUntil, current.personHeardAt);
-  const wait = Math.max(0, quietFrom + grace - Date.now());
-  current.byeTimer = setTimeout(() => {
-    current.byeTimer = null;
-    if (current.over || !current.voiceSaidBye || !(current.personSaidBye || alone())) return;
-    if (Date.now() - current.personHeardAt < grace) return armGoodbye(current);
-    console.error(`phone-calls: both sides said goodbye to ${current.who}; hanging up`);
-    current.endedAfterGoodbyes = true;
-    tell(current.line, { hangup: true });
-  }, wait);
+  const remaining = Math.max(current.voicePlaysUntil, current.spokeAt) + grace - Date.now();
+  if (remaining > 0) {
+    current.byeTimer = setTimeout(() => armGoodbye(current), remaining);
+    return;
+  }
+  current.endedAfterGoodbyes = true;
+  tell(current.line, { hangup: true });
 }
 
 /** Mean absolute sample of a frame of 16-bit little-endian PCM, base64. */
@@ -1016,40 +1004,34 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
     // rang after their own "hello?" (an opening said at once talked over it, 8 Dec 2026)
     ...(!resumed && current.opening && { opening: current.opening }),
     hooks: {
-      audio: (pcm, ms) => {
+      audio: (pcm, _ms, playsUntil) => {
         // nobody is listening until the call is answered
         if (!mine() || current.answeredAt === null) return;
-        // the room has paced it, so the line plays each frame as it comes (`last`: no gathering)
         tell(current.line, { pcm, last: true });
-        current.voicePlaysUntil = Math.max(Date.now(), current.voicePlaysUntil) + ms;
-        if (current.byeTimer) armGoodbye(current);
+        current.voicePlaysUntil = playsUntil;
       },
       clear: () => {
         if (!mine()) return;
         tell(current.line, { clear: true });
         current.voicePlaysUntil = Date.now();
+        cancelGoodbye(current);
       },
       // the call's last lines come while it ends, and belong to its record
       said: (by, text) => {
         // The room cuts a line where someone else starts to speak, and what is left of it can be
         // a full stop alone. Such a line says nothing: it is no word after a goodbye.
         if (!/[\p{L}\p{N}]/u.test(text)) return;
-        const now = Date.now();
-        if (by === "voice") {
-          current.said.push(`Voice: ${text}`);
-          current.voiceSaidBye = GOODBYE.test(text);
-          current.spokeAt = now;
-          if (current.voiceSaidBye) current.voiceByeAt = now;
-        } else if (by === "person") {
-          current.said.push(`Person: ${text}`);
-          current.personSaidBye = GOODBYE.test(text);
-          current.spokeAt = current.personSpokeAt = now;
-        } else {
-          // someone else on the call: a member who opened it on a page
-          current.said.push(`${by}: ${text}`);
-          current.spokeAt = now;
+        const name = by === "voice" ? "Voice" : by === "person" ? "Person" : by;
+        current.said.push(`${name}: ${text}`);
+        if (!mine()) return;
+        current.spokeAt = Date.now();
+        if (!GOODBYE.test(text) || (by !== "voice" && by !== "person")) {
+          cancelGoodbye(current);
+          return;
         }
-        if (!current.over) armGoodbye(current);
+        if (by === "voice") current.voiceSaidBye = true;
+        else current.personSaidBye = true;
+        armGoodbye(current);
       },
       // a call's agent is asked by the room itself; a sales call has none, and this lend answers
       ask: (id, request) => {
@@ -1062,7 +1044,8 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
         console.error(
           `phone-calls: the call's room was reset under the call; the line is on it again after ${String(ms)} ms`,
         );
-        if (current.over || !room || current.answeredAt === null || ms < RESET_NOTICED_MS) return;
+        if (!mine() || !room || current.answeredAt === null || ms < RESET_NOTICED_MS) return;
+        cancelGoodbye(current);
         apologise(current, room, cutInTheOpening(current));
       },
       voiceEnded: (why) => {
@@ -1073,6 +1056,7 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
           tell(current.line, { hangup: true });
           return;
         }
+        cancelGoodbye(current);
         current.reconnects += 1;
         console.error(`phone-calls: the voice ended (${why}); bringing it back`);
         const again = cutInTheOpening(current);
@@ -1097,6 +1081,7 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
           tell(current.line, { hangup: true });
           return;
         }
+        cancelGoodbye(current);
         current.reconnects += 1;
         current.metrics.voiceEnds.push(`the room lost the phone: ${why}`);
         console.error(`phone-calls: the call's room lost the phone (${why}); joining it again`);
@@ -1534,8 +1519,7 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
     if (!event.pcm || !current) return;
     if (current.room) current.room.mic(event.pcm);
     else current.metrics.micFramesWithoutRoom++;
-    if (soundLevel(event.pcm) > PERSON_SOUND_LEVEL)
-      current.spokeAt = current.personHeardAt = Date.now();
+    if (soundLevel(event.pcm) > PERSON_SOUND_LEVEL) current.spokeAt = Date.now();
     return;
   }
   if (event.event === "ready") {

@@ -11,6 +11,7 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
+import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "./pretend-mind.ts";
@@ -199,7 +200,50 @@ try {
       .sent.some((m) => m.event === "start"),
   );
   assert.equal(on("voice/say").length, 2);
-  await end();
+
+  // A short call can have both goodbye captions before the first audio.
+  // Neither an interrupted goodbye nor one followed by a desk question can end it.
+  const live = rooms.sockets().at(-1)!;
+  const leg = phones("dialing")[0]!.payload.leg;
+  const farewell = () => {
+    rooms.said(room, { actor: `phone:${String(leg)}`, name: "Sam" }, "Goodbye");
+    rooms.said(room, { actor: "agent:voice-openai", name: "Voice" }, "Bye", true);
+  };
+  const play = () =>
+    live.says({ event: "media", media: { payload: Buffer.alloc(640).toString("base64") } });
+  const startAt = heard().length;
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  try {
+    farewell();
+    mock.timers.tick(100);
+    play();
+    live.says({ event: "clear" });
+    mock.timers.tick(8_100);
+    farewell();
+    rooms.said(room, { actor: "desk", name: "Desk" }, "Wait, one more question");
+    mock.timers.tick(8_100);
+    rooms.said(room, { actor: "agent:voice-openai", name: "Voice" }, "Bye", true);
+    mock.timers.tick(7_999);
+    rooms.said(room, { actor: `phone:${String(leg)}`, name: "Sam" }, "Please wait");
+    mock.timers.tick(8_100);
+    farewell();
+    mock.timers.tick(100);
+    play();
+    mock.timers.tick(2_519);
+    play(); // the final frame extends the quiet deadline
+    mock.timers.tick(2_520);
+  } finally {
+    mock.timers.reset();
+  }
+  await until("one final goodbye hangs up", () => ended().length === 3);
+  for (const wait of mind.waits) wait.answer();
+  assert.deepEqual(
+    heard()
+      .slice(startAt)
+      .map((e) => (e.pcm ? "audio" : Object.keys(e)[0])),
+    ["audio", "clear", "audio", "audio", "hangup"],
+  );
+  assert.equal(ended()[2]!.payload.endedAfterGoodbyes, true);
 
   // A STRANGER'S MESSAGE is one fact and one mail for the call. A call from one of our own test
   // lines is carried the same way, and its facts and its mail say that it was a test.
