@@ -216,10 +216,6 @@ type Mind = RoomMind & {
       readFile(path: string, options: { commitOid: string }): Promise<string>;
     };
   };
-  agents: {
-    get(path: string): { message(text: string): Promise<unknown> };
-    create(path: string): Promise<unknown>;
-  };
   kv: {
     get(key: string): Promise<string | null>;
     put(key: string, value: string): Promise<unknown>;
@@ -352,7 +348,7 @@ type BridgeEvent = {
 let itx: Mind | undefined;
 let active: ActiveCall | null = null;
 
-/** Each caller's agent, `/agents/voice/phone-<digits>`, started once (`itx.agents.create`, which
+/** Each caller's agent, `/agents/voice/phone-<digits>`, started once (`agent/created`, keyed, which
  *  writes nothing for an agent that is there) and kept: its context is the room of every call
  *  with that person. A refused start is asked again on the next call, or on the next reconnection
  *  for a caller this lend answers (provisionAnswered). */
@@ -362,7 +358,13 @@ function agentFor(mind: Mind, path: string): Promise<unknown> {
     throw new Error("A sales call must never start a general mind agent.");
   let started = agents.get(path);
   if (!started) {
-    const asked = mind.agents.create(path);
+    // Since 15 December 2026 an agent starts from its own context: `agent/created`, keyed so a
+    // second call writes nothing (iterate.com config 3f1c528c retired `itx.agents.create`).
+    const asked = mind.cd(path).append({
+      type: "events.iterate.com/agent/created",
+      idempotencyKey: `agent-created:${path}`,
+      payload: {},
+    });
     started = asked;
     agents.set(path, asked);
     asked.catch(() => {
@@ -1279,13 +1281,16 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
         );
   }
   if (current.reportTo && itx)
-    await itx.agents
-      .get(current.reportTo)
-      .message(
-        answered
-          ? `[phone call to ${current.who} ended after ${String(seconds)} s: ${reason}] What was said:\n${transcript || "(nothing was transcribed)"}\n(the caller's agent, with everything it did: ${current.agentPath ?? "none"})`
-          : `[phone call to ${current.who} was not answered: ${reason}]`,
-      )
+    await itx
+      .cd(current.reportTo)
+      .append({
+        type: "events.iterate.com/agent/message-received",
+        payload: {
+          message: answered
+            ? `[phone call to ${current.who} ended after ${String(seconds)} s: ${reason}] What was said:\n${transcript || "(nothing was transcribed)"}\n(the caller's agent, with everything it did: ${current.agentPath ?? "none"})`
+            : `[phone call to ${current.who} was not answered: ${reason}]`,
+        },
+      })
       .catch((error: unknown) =>
         console.error(
           `phone-calls: could not report to ${String(current.reportTo)}: ${String(error)}`,

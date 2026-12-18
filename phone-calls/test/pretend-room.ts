@@ -1,5 +1,5 @@
 // pretend-room.ts — a pretend mind whose calls are rooms (the mind's @repos/calls/media), for the
-// tests of calls-iterate.ts. On top of pretend-mind.ts: `itx.calls.phoneLeg`, `itx.agents.create`,
+// tests of calls-iterate.ts. On top of pretend-mind.ts: `itx.calls.phoneLeg`, `agent/created`,
 // appends of several events with their offsets, a voice session that comes live a moment after it
 // is asked for and ends with the phone, and the sockets that phones open (a pretend WebSocket in
 // place of the global one).
@@ -71,13 +71,6 @@ export function pretendRoomMind(defaultVoice: () => Promise<unknown> = async () 
         wsUrl: `wss://meet.example/ws/${leg}`,
       }),
     },
-    agents: {
-      ...mind.itx.agents,
-      create: async (path: string) => {
-        created.push(path);
-        return { path, created: true };
-      },
-    },
     cd: (path: string) => {
       const context = mind.itx.cd(path);
       type Event = Parameters<typeof context.append>[0];
@@ -87,6 +80,14 @@ export function pretendRoomMind(defaultVoice: () => Promise<unknown> = async () 
         append: async (...events: Event[]) => {
           const appended = [];
           for (const event of events) {
+            if (event.type === "events.iterate.com/agent/created") {
+              if (!created.includes(path)) created.push(path);
+              continue;
+            }
+            if (event.type === "events.iterate.com/agent/message-received") {
+              mind.messages.push({ to: path, text: String(event.payload.message) });
+              continue;
+            }
             await context.append(event);
             appended.push({ ...event, offset: mind.events.length });
             if (event.type === "voice/session-requested") {
