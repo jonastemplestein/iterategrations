@@ -86,10 +86,18 @@ export type RoomContext = {
 /** The mind, as much of it as a room's phone uses. */
 export type RoomMind = {
   cd(path: string): RoomContext;
-  calls: {
-    phoneLeg(input: { callPath: string; leg: string; audio?: string }): Promise<{ wsUrl: string }>;
-  };
+  stdlib: PhoneLegs;
+  calls: PhoneLegs;
 };
+
+type PhoneLegs = {
+  phoneLeg(input: { callPath: string; leg: string; audio?: string }): Promise<{ wsUrl: string }>;
+};
+
+/** Which worker of the mind opens a phone leg: `calls`, the Calls service a mind opts into, or
+ *  `stdlib` for a mind that has not (PHONE_LEG_WORKER=stdlib, as Jeeves until it moves). */
+const PHONE_LEG_WORKER = process.env.PHONE_LEG_WORKER === "stdlib" ? "stdlib" : "calls";
+const phoneLegs = (mind: RoomMind): PhoneLegs => mind[PHONE_LEG_WORKER];
 
 export type VoiceChoice = { voice: Voice; voiceSource: "room" | "sales" | "fallback" };
 
@@ -387,7 +395,7 @@ export async function openRoom(
     const kept = address;
     address = null;
     if (kept && Date.now() - kept.at < ADDRESS_FRESH_MS) return kept.wsUrl;
-    return (await link.calls.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
+    return (await phoneLegs(link).phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
   };
 
   /** The phone's socket, open. The room refuses it until its own state has the phone, so the
@@ -510,7 +518,8 @@ export async function openRoom(
   signal?.throwIfAborted();
   // Minting a socket address for the SAME leg is safe to repeat. Never
   // retry the phone announcement, a dial or the voice request.
-  const mint = async () => (await link.calls.phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
+  const mint = async () =>
+    (await phoneLegs(link).phoneLeg({ callPath: path, leg, audio: AUDIO })).wsUrl;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const first = mint();
   try {
