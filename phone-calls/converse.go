@@ -12,7 +12,8 @@
 //	replyMs         that reply's first → last sound (until replyEndSilenceMs of silence)
 //	interrupt.stopMs
 //	                the interruption's first sound → the voice's last sound before 300 ms of silence
-//	hangupMs        the end of a line that asks to be hung up on → the far end's BYE
+//	hangupMs        the end of a line that asks to be hung up on → the far end's BYE, or its audio
+//	                stopping (the bridge sends a packet every 20 ms; a BYE can miss a NATed rig)
 //
 // Sound is a 20 ms packet louder than the noise floor (voicedRMS); it is this rig's own measure,
 // for timing only.
@@ -26,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/diago/media"
@@ -34,6 +36,9 @@ import (
 
 // A packet louder than this (RMS of PCM16) is sound; a quiet line is far below it.
 const voicedRMS = 300
+
+// lineGoneAfter is how long the line's audio may stop before the far end counts as gone.
+const lineGoneAfter = 1500 * time.Millisecond
 
 type converseScript struct {
 	// how long to wait for the opening to start, and for any reply to start (ms)
@@ -205,6 +210,7 @@ func converse(ctx context.Context, target, scriptPath, outDir string) error {
 	report := converseReport{Target: target, StartedAt: start, Turns: []turnReport{}}
 	rec := newRecorder()
 	far := &farEnd{}
+	var lastPacket atomic.Int64 // unix ns of the line's last packet
 	mouth := &talker{}
 	writer, err := call.media.AudioWriter()
 	if err != nil {
@@ -237,6 +243,7 @@ func converse(ctx context.Context, target, scriptPath, outDir string) error {
 			}
 			rec.heard(h.Timestamp, decoded)
 			far.heard(time.Now(), decoded)
+			lastPacket.Store(time.Now().UnixNano())
 		}
 	}()
 	go func() { // this caller's side, one packet every 20 ms
@@ -267,7 +274,8 @@ func converse(ctx context.Context, target, scriptPath, outDir string) error {
 		case <-hungUp:
 			return true
 		default:
-			return false
+			at := lastPacket.Load()
+			return at != 0 && time.Since(time.Unix(0, at)) > lineGoneAfter
 		}
 	}
 	// waitUntil polls `check` every 10 ms until it answers, the deadline passes or the call ends.
@@ -324,7 +332,13 @@ func converse(ctx context.Context, target, scriptPath, outDir string) error {
 		said := time.Now()
 		if turn.ExpectHangup {
 			if waitUntil(time.Duration(script.HangupTimeoutMs)*time.Millisecond, func(time.Time) bool { return ended() }) {
-				tr.HangupMs = ms(time.Since(said))
+				end := time.Now()
+				select {
+				case <-hungUp:
+				default: // the audio stopped: the call ended with its last packet
+					end = time.Unix(0, lastPacket.Load())
+				}
+				tr.HangupMs = ms(end.Sub(said))
 			} else {
 				tr.Note = "not hung up on"
 			}
