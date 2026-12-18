@@ -409,6 +409,26 @@ export function provideWhatsApp(input: {
     if (!socket) throw new Error("WhatsApp is not connected yet.");
     return socket as unknown as Record<string, (...args: unknown[]) => unknown>;
   };
+  /** WhatsApp drops a `composing` after about ten seconds, so "typing…" is repeated here until
+   *  this account sends to the chat (a reaction aside), sends it another presence, or ten minutes pass. */
+  const typing = new Map<string, ReturnType<typeof setInterval>>();
+  const holdTyping = (name: string, [first, second]: unknown[]) => {
+    const react = (second as { react?: unknown } | undefined)?.react;
+    const jid = name === "sendPresenceUpdate" ? second : name === "sendMessage" && !react && first;
+    if (typeof jid !== "string") return;
+    clearInterval(typing.get(jid));
+    typing.delete(jid);
+    if (first !== "composing") return;
+    const until = Date.now() + 600_000;
+    const timer = setInterval(() => {
+      if (Date.now() > until) return void (clearInterval(timer), typing.delete(jid));
+      // `current()` throws while reconnecting: a missed refresh is no failure
+      Promise.resolve()
+        .then(() => current().sendPresenceUpdate!("composing", jid))
+        .catch(() => {});
+    }, 5_000);
+    typing.set(jid, timer);
+  };
   return async function provide(connection: { itx: Itx }) {
     itx = connection.itx;
     await (connected ??= input.connect(onSocket));
@@ -418,6 +438,7 @@ export function provideWhatsApp(input: {
       if (typeof value === "function")
         lent[name] = async (...args: unknown[]) => {
           refuseLocalUrls(args);
+          holdTyping(name, args);
           const socket = current();
           try {
             return json(await socket[name]!(...(revive(args) as unknown[])));
@@ -461,7 +482,7 @@ export function provideWhatsApp(input: {
     lent.__describe = () => ({
       instructions:
         ACCOUNT +
-        " through Baileys (https://baileys.wiki), a linked device on its owner's computer. Every function is Baileys' socket function of the same name, so Baileys' documentation is this API's, e.g. sendMessage(jid, { text }), sendMessage(jid, { image: { url }, caption }), sendMessage(jid, { react: { text, key } }), groupMetadata(jid), onWhatsApp(...phones), updateProfilePicture(jid, { url }). A jid is <digits>@s.whatsapp.net (a person), …@g.us (a group) or …@lid. Bytes cross as { type: 'Buffer', data: <base64> }. Media: pass { url } — an https: URL (an itx.files URL works) or a data: URL; nothing else. Added to the socket's own: downloadMedia(message) answers the bytes of a received message's media (store them with itx.files); user() answers the linked account (Baileys' sock.user); getPNForLID(lid) and getLIDForPN(pn) translate between a …@lid and a phone number's jid. Every event of the socket lands on " +
+        " through Baileys (https://baileys.wiki), a linked device on its owner's computer. Every function is Baileys' socket function of the same name, so Baileys' documentation is this API's, e.g. sendMessage(jid, { text }), sendMessage(jid, { image: { url }, caption }), sendMessage(jid, { react: { text, key } }), groupMetadata(jid), onWhatsApp(...phones), updateProfilePicture(jid, { url }). sendPresenceUpdate('composing', jid) stays on until this account sends to that chat, sends it another presence, or ten minutes pass. A jid is <digits>@s.whatsapp.net (a person), …@g.us (a group) or …@lid. Bytes cross as { type: 'Buffer', data: <base64> }. Media: pass { url } — an https: URL (an itx.files URL works) or a data: URL; nothing else. Added to the socket's own: downloadMedia(message) answers the bytes of a received message's media (store them with itx.files); user() answers the linked account (Baileys' sock.user); getPNForLID(lid) and getLIDForPN(pn) translate between a …@lid and a phone number's jid. Every event of the socket lands on " +
         input.logPath +
         " as whatsapp/<Baileys' event name> with Baileys' data in payload.data: whatsapp/messages.upsert (one event a message: payload.data.messages[0], payload.data.type), whatsapp/messages.update (delivery, read, edits), whatsapp/message-receipt.update, whatsapp/group-participants.update, whatsapp/presence.update, whatsapp/call, …; and what belongs to one chat lands again on " +
         input.logPath +
