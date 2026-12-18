@@ -66,6 +66,8 @@ export function pretendMind() {
             keys.add(event.idempotencyKey);
           }
           mind.events.push({ path, type: event.type, payload: event.payload });
+          if (event.type === "events.iterate.com/agent/message-received")
+            mind.messages.push({ to: path, text: String(event.payload.message) });
           const { activation } = event.payload;
           // the relay accepts a press, and a call's end comes back through the subscription
           if (event.type === "events.iterate.com/voice-agent/call-started")
@@ -118,11 +120,6 @@ export function pretendMind() {
           return { [Symbol.dispose]() {} };
         },
       }),
-      agents: {
-        get: (to: string) => ({
-          message: async (text: string) => void mind.messages.push({ to, text }),
-        }),
-      },
     },
   };
   return mind;

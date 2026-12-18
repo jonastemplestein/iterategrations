@@ -84,10 +84,6 @@ export function pretendRoomMind(defaultVoice: () => Promise<unknown> = async () 
               if (!created.includes(path)) created.push(path);
               continue;
             }
-            if (event.type === "events.iterate.com/agent/message-received") {
-              mind.messages.push({ to: path, text: String(event.payload.message) });
-              continue;
-            }
             await context.append(event);
             appended.push({ ...event, offset: mind.events.length });
             if (event.type === "voice/session-requested") {
