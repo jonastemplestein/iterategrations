@@ -517,7 +517,7 @@ func (f lineSink) Write(p []byte) (int, error) { return f(p) }
 
 func TestEndWhileRecorderBusy(t *testing.T) {
 	call := &liveCall{voice: newVoiceQueue(), done: make(chan struct{})}
-	call.voice.push(make([]byte, 2*startPlayingAfterSamples))
+	call.voice.push(make([]byte, 2*startPlayingAfterSamples), false)
 	rec := newRecorder()
 	call.rec.Store(rec)
 	var late, sent int
@@ -579,4 +579,37 @@ func TestRecordingCountsDeliveredAudio(t *testing.T) {
 			t.Fatalf("writes %d, errors %d, recording ends at %d samples", n, call.voice.snapshot().WriteErrors, rec.outAt)
 		}
 	})
+}
+
+// A room command carries PCM and its end flag together. A sender between
+// those updates would mistake a short complete chunk for one still gathering.
+func TestRoomChunkPublication(t *testing.T) {
+	q := newVoiceQueue()
+	s := server{active: &liveCall{voice: q}}
+	cmd := serveInput{PCM: "AQA=", Last: true}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 4096 {
+			q.clear()
+			s.handle(cmd)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			if frame := q.readFrame(); len(frame) != voiceFrame || frame[0] != 1 {
+				t.Fatal("final chunk missed the first tick")
+			}
+			return
+		default:
+		}
+		q.mu.Lock()
+		partial := len(q.samples) != 0 && !q.complete
+		q.mu.Unlock()
+		if partial {
+			<-done
+			t.Fatal("PCM visible before its completion flag")
+		}
+	}
 }

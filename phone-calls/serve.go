@@ -933,12 +933,9 @@ func (s *server) handle(input serveInput) {
 	if input.Clear {
 		lc.voice.clear()
 	}
-	if input.PCM != "" {
-		if pcm, err := base64.StdEncoding.DecodeString(input.PCM); err == nil {
-			lc.voice.push(pcm)
-		}
-	}
-	if input.Last {
+	if pcm, err := base64.StdEncoding.DecodeString(input.PCM); input.PCM != "" && err == nil {
+		lc.voice.push(pcm, input.Last)
+	} else if input.Last {
 		lc.voice.last()
 	}
 	if input.DTMF != "" {

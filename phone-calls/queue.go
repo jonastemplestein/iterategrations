@@ -49,7 +49,8 @@ type voiceQueue struct {
 func newVoiceQueue() *voiceQueue { return &voiceQueue{stats: voiceStats{FrameMs: frameMs}} }
 
 // push queues PCM16 little-endian audio at 16 kHz.
-func (q *voiceQueue) push(pcm []byte) {
+// Publish the end flag under the same lock so a short final chunk plays immediately.
+func (q *voiceQueue) push(pcm []byte, last bool) {
 	samples := make([]int16, len(pcm)/2)
 	for i := range samples {
 		samples[i] = int16(binary.LittleEndian.Uint16(pcm[2*i:]))
@@ -58,7 +59,7 @@ func (q *voiceQueue) push(pcm []byte) {
 	if len(q.samples) == 0 && !q.playing {
 		q.waitingFrom = time.Now()
 	}
-	q.complete = false
+	q.complete = last
 	q.samples = append(q.samples, samples...)
 	if queued := len(q.samples) * 1000 / voiceRate; queued > q.stats.MaxQueuedMs {
 		q.stats.MaxQueuedMs = queued
