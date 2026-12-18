@@ -44,6 +44,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
@@ -237,6 +238,12 @@ type Mind = RoomMind & {
     put(key: string, value: string): Promise<unknown>;
     delete(key: string): Promise<unknown>;
   };
+  files: {
+    get(path: string): {
+      put(file: { contentType: string; data: Uint8Array }): Promise<unknown>;
+      url(): Promise<{ url: string; expiresAt: string }>;
+    };
+  };
 };
 
 type CallInput = {
@@ -339,6 +346,8 @@ type ActiveCall = {
   voicePlaysUntil: number;
   byeTimer: ReturnType<typeof setTimeout> | null;
   endedAfterGoodbyes: boolean;
+  /** The call's line audio as serve.go wrote it (PHONE_CALLS_RECORD_DIR), until keepRecording. */
+  recordingFile?: string;
   /** Last transcript or sound from the caller, and the watch for silent or overlong calls. */
   spokeAt: number;
   limitWatch: ReturnType<typeof setInterval> | null;
@@ -352,6 +361,8 @@ type BridgeEvent = {
   reason?: string;
   answered?: boolean;
   stats?: Record<string, number>;
+  /** `ended`: the WAV of the call's line, with PHONE_CALLS_RECORD_DIR (serve.go, record.go). */
+  recording?: string;
   number?: string;
   from?: string;
   untrusted?: boolean;
@@ -1209,6 +1220,31 @@ function briefFor(current: ActiveCall): string {
     .join(" ");
 }
 
+/** A CALL'S RECORDING (serve.go writes the line's audio with PHONE_CALLS_RECORD_DIR: the person
+ *  on the left, the voice as the line carried it on the right) is kept in the mind's files for a
+ *  member's call only, to listen back to how a voice did; anyone else's is deleted unheard, as is
+ *  the file on this computer once it is kept. Answers where it went, or null. */
+async function keepRecording(
+  current: ActiveCall,
+): Promise<{ path: string; url?: string; expiresAt?: string } | null> {
+  const file = current.recordingFile;
+  if (!file) return null;
+  try {
+    if (!itx || !isMember(current.number)) return null;
+    const data = new Uint8Array(await readFile(file));
+    const path = `/phone-calls/recordings/${new Date().toISOString().slice(0, 10)}/${current.callId}.wav`;
+    const kept = itx.files.get(path);
+    await kept.put({ contentType: "audio/wav", data });
+    const link = await kept.url().catch(() => null);
+    return { path, ...(link && { url: link.url, expiresAt: link.expiresAt }) };
+  } catch (error) {
+    console.error(`phone-calls: the call's recording was not kept: ${String(error)}`);
+    return null;
+  } finally {
+    await rm(file, { force: true }).catch(() => undefined);
+  }
+}
+
 /** The phone call is over: its phone leaves the room, its end is recorded, and whoever asked for
  *  the report is told. Once per call. */
 async function finished(current: ActiveCall, reason: string, answered: boolean): Promise<void> {
@@ -1230,6 +1266,7 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
   }
   const transcript = current.said.join("\n");
   const testLine = TEST_LINES.has(current.number);
+  const recording = await keepRecording(current);
   await record("call-ended", {
     callId: current.callId,
     line: current.line.number,
@@ -1252,6 +1289,7 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
     activations: current.activations,
     reportTo: current.reportTo ?? null,
     transcript,
+    ...(recording && { recording }),
     metrics: current.metrics,
   });
   // THE CALLER'S AGENT KEEPS EVERY CALL with that person. The voice asks it only what it cannot
@@ -1605,6 +1643,7 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
   }
   if (event.event === "ended") {
     current.metrics.bridge = event.stats ?? null;
+    if (typeof event.recording === "string") current.recordingFile = event.recording;
     if (event.reason === NO_AUDIO)
       console.error(`phone-calls: the call with ${current.who} carried no audio from the line`);
     void finished(current, event.reason ?? "ended", Boolean(event.answered));

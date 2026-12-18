@@ -25,6 +25,8 @@
 //	        {"event":"answered","callId":"…"}                 the call is up, either direction of call
 //	        {"event":"mic","pcm":"…"}                         what the person says, one 60 ms frame a line
 //	        {"event":"ended","callId":"…","reason":"…","answered":true,"stats":{…}}
+//	                                                          (and "recording": a WAV of the call's
+//	                                                          line, with PHONE_CALLS_RECORD_DIR: record.go)
 //
 // The line is SIP over UDP (Andrews & Arnold's voiceless.aa.net.uk), audio G.711 A-law at 8 kHz in
 // 20 ms packets (codec.go). A call that is up and carries no audio from the line within a few
@@ -49,6 +51,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,6 +67,9 @@ import (
 // noAudio is the reason a call that is up and carries nothing from the line is ended with: the
 // WhatsApp bridge's own words, which calls.ts knows.
 const noAudio = "answered, but no audio flowed"
+
+// recordDir is where an answered call's audio is written (record.go): unset, nothing is recorded.
+var recordDir = os.Getenv("PHONE_CALLS_RECORD_DIR")
 
 // lineCodecs is all the line is offered: A-law, and RFC 2833 digits (logged, not used).
 var lineCodecs = []media.Codec{media.CodecAudioAlaw, media.CodecTelephoneEvent8000}
@@ -116,9 +122,10 @@ type liveCall struct {
 	rang      atomic.Bool // "ringing" was said (a placed call)
 	ended     atomic.Bool
 	over      sync.Once
-	done      chan struct{} // closed when the call is over: its media loops stop
-	dtmf      chan rune     // RFC 2833/4733 digits to send from sendLoop
-	lastHeard atomic.Int64  // unix ms of the newest packet from the line
+	done      chan struct{}            // closed when the call is over: its media loops stop
+	dtmf      chan rune                // RFC 2833/4733 digits to send from sendLoop
+	lastHeard atomic.Int64             // unix ms of the newest packet from the line
+	rec       atomic.Pointer[recorder] // the call's audio, with PHONE_CALLS_RECORD_DIR (record.go)
 
 	mu      sync.Mutex
 	decided chan string        // an incoming call: "answer" or "reject"
@@ -420,10 +427,19 @@ func (s *server) finish(lc *liveCall, reason string) {
 			s.emit(map[string]any{"event": "failed", "reason": reason})
 			return
 		}
-		s.emit(map[string]any{
+		event := map[string]any{
 			"event": "ended", "callId": lc.id, "reason": reason,
 			"answered": lc.accepted.Load(), "stats": lc.voice.snapshot(),
-		})
+		}
+		if rec := lc.rec.Load(); rec != nil && lc.accepted.Load() {
+			path := filepath.Join(recordDir, lc.id+".wav")
+			if err := rec.write(path); err != nil {
+				s.log.Warn().Err(err).Str("call_id", lc.id).Msg("the call's recording was not written")
+			} else {
+				event["recording"] = path
+			}
+		}
+		s.emit(event)
 	})
 }
 
@@ -455,6 +471,9 @@ func (s *server) up(lc *liveCall, med *diago.DialogMedia) error {
 	lc.voice.answered(time.Now())
 	lc.accepted.Store(true)
 	s.emit(map[string]any{"event": "answered", "callId": lc.id})
+	if recordDir != "" {
+		lc.rec.Store(newRecorder())
+	}
 	go s.sendLoop(lc, writer)
 	go s.receiveLoop(lc, med)
 	go s.watch(lc)
@@ -530,8 +549,12 @@ func (s *server) sendLoop(lc *liveCall, writer *diago.DTMFWriter) {
 		if frame == nil {
 			frame = silence
 		}
-		for i, sample := range down.process(frame) {
+		samples := down.process(frame)
+		for i, sample := range samples {
 			payload[i] = alawEncode(sample)
+		}
+		if rec := lc.rec.Load(); rec != nil {
+			rec.sent(samples)
 		}
 		_, err := writer.Write(payload)
 		lc.voice.wrote(time.Now(), queued, err)
@@ -579,6 +602,9 @@ func (s *server) receiveLoop(lc *liveCall, med *diago.DialogMedia) {
 		decoded = decoded[:0]
 		for _, code := range buf[:n] {
 			decoded = append(decoded, alawDecode(code))
+		}
+		if rec := lc.rec.Load(); rec != nil {
+			rec.heard(h.Timestamp, decoded)
 		}
 		pending = append(pending, up.process(decoded)...)
 		for len(pending) >= micFrameSamples {

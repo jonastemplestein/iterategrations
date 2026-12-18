@@ -65,3 +65,30 @@ func writeWAV(path string, samples []int16, rate int) error {
 	}
 	return os.WriteFile(path, data, 0o644)
 }
+
+// writeStereoWAV writes two channels as a stereo PCM16 file, the shorter one padded with silence.
+func writeStereoWAV(path string, left, right []int16, rate int) error {
+	frames := max(len(left), len(right))
+	data := make([]byte, 44+4*frames)
+	copy(data[0:], "RIFF")
+	binary.LittleEndian.PutUint32(data[4:], uint32(36+4*frames))
+	copy(data[8:], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(data[16:], 16)
+	binary.LittleEndian.PutUint16(data[20:], 1) // PCM
+	binary.LittleEndian.PutUint16(data[22:], 2) // stereo
+	binary.LittleEndian.PutUint32(data[24:], uint32(rate))
+	binary.LittleEndian.PutUint32(data[28:], uint32(4*rate))
+	binary.LittleEndian.PutUint16(data[32:], 4)
+	binary.LittleEndian.PutUint16(data[34:], 16)
+	copy(data[36:], "data")
+	binary.LittleEndian.PutUint32(data[40:], uint32(4*frames))
+	for i := 0; i < frames; i++ {
+		if i < len(left) {
+			binary.LittleEndian.PutUint16(data[44+4*i:], uint16(left[i]))
+		}
+		if i < len(right) {
+			binary.LittleEndian.PutUint16(data[46+4*i:], uint16(right[i]))
+		}
+	}
+	return os.WriteFile(path, data, 0o644)
+}
