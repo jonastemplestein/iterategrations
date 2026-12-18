@@ -91,6 +91,7 @@ try {
     ["in", `+${member}`, "Hello Sam."],
   );
   const asked = on("voice/session-requested")[0]!.payload;
+  assert.equal(asked.endOnGoodbye, true, "a phone call ends on an exchanged goodbye");
   assert.equal(asked.facet, "voice-openai");
   assert.equal(bridge.status()?.voiceSource, "room");
   assert.equal(bridge.status()?.voice, "voice-openai");

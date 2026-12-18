@@ -651,7 +651,9 @@ export async function openRoom(
         setup.voiceRequestedMs = elapsed();
         await link.cd(path).append({
           type: SESSION_REQUESTED,
-          payload: { facet: voiceAi, ...(instructions && { instructions }) },
+          // a phone call is one person: a goodbye both sides have said ends it (GPT-Live hangs
+          // up only in this mode; the others hang up with their own tool either way)
+          payload: { facet: voiceAi, endOnGoodbye: true, ...(instructions && { instructions }) },
         });
         await came.promise;
       } finally {
