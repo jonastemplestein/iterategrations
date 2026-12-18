@@ -1222,7 +1222,7 @@ function briefFor(current: ActiveCall): string {
 
 /** A CALL'S RECORDING (serve.go writes the line's audio with PHONE_CALLS_RECORD_DIR: the person
  *  on the left, the voice as the line carried it on the right) is kept in the mind's files for a
- *  member's call only, to listen back to how a voice did; anyone else's is deleted unheard, as is
+ *  member's or a test call only, to listen back to how a voice did; anyone else's is deleted unheard, as is
  *  the file on this computer once it is kept. Answers where it went, or null. */
 async function keepRecording(
   current: ActiveCall,
@@ -1230,7 +1230,7 @@ async function keepRecording(
   const file = current.recordingFile;
   if (!file) return null;
   try {
-    if (!itx || !isMember(current.number)) return null;
+    if (!itx || !(isMember(current.number) || isTest(current))) return null;
     const data = new Uint8Array(await readFile(file));
     const path = `/phone-calls/recordings/${new Date().toISOString().slice(0, 10)}/${current.callId}.wav`;
     const kept = itx.files.get(path);

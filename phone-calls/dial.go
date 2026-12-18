@@ -23,10 +23,6 @@ import (
 
 func dial(ctx context.Context, target, playFile, recordFile string, length time.Duration) error {
 	log := zerolog.Ctx(ctx)
-	var recipient sip.Uri
-	if err := sip.ParseUri(target, &recipient); err != nil {
-		return fmt.Errorf("parse %q: %w", target, err)
-	}
 	play, rate, err := readWAV(playFile)
 	if err != nil {
 		return err
@@ -39,60 +35,12 @@ func dial(ctx context.Context, target, playFile, recordFile string, length time.
 		playAfter = time.Duration(seconds * float64(time.Second))
 	}
 
-	// the host's SIP servers, as a phone finds them (aa.org.uk only has SRV records)
-	destination := net.JoinHostPort(recipient.Host, "5060")
-	if recipient.Port != 0 {
-		destination = net.JoinHostPort(recipient.Host, strconv.Itoa(recipient.Port))
-	} else if _, records, err := net.LookupSRV("sip", "udp", recipient.Host); err == nil && len(records) > 0 {
-		destination = net.JoinHostPort(records[0].Target, strconv.Itoa(int(records[0].Port)))
-	}
-	destinationHost, _, _ := net.SplitHostPort(destination)
-	bind := envOr("PHONE_DIAL_BIND", "")
-	if bind == "" {
-		if bind, err = localAddressTowards(destinationHost); err != nil {
-			return err
-		}
-	}
-	port, _ := strconv.Atoi(envOr("PHONE_DIAL_PORT", "5072"))
-	// the public address in Contact and SDP, or the line's audio never reaches this caller
-	publicIP, publicPort, err := publicAddress(bind, port)
-	if err != nil {
-		return fmt.Errorf("find the public address: %w", err)
-	}
-	ua, err := sipgo.NewUA(sipgo.WithUserAgent(envOr("PHONE_DIAL_FROM", "phonetest")), sipgo.WithUserAgentHostname(bind))
+	call, err := placeTestCall(ctx, target)
 	if err != nil {
 		return err
 	}
-	defer ua.Close()
-	dg := diago.NewDiago(ua,
-		diago.WithLogger(diagoLogger()),
-		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: bind, BindPort: port, ExternalHost: publicIP, ExternalPort: publicPort}),
-		diago.WithMediaConfig(diago.MediaConfig{Codecs: lineCodecs}),
-	)
-	if err := dg.ServeBackground(ctx, func(d *diago.DialogServerSession) {}); err != nil {
-		return err
-	}
-	d, err := dg.NewDialog(recipient, diago.NewDialogOptions{})
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	d.InviteRequest.SetDestination(destination)
-	log.Info().Str("to", recipient.String()).Str("via", destination).Msg("dialling")
-	ringing, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	med, err := d.Invite(ringing, diago.InviteClientOptions{
-		OnResponse: func(res *sip.Response) error {
-			log.Info().Int("status", res.StatusCode).Str("reason", res.Reason).Msg("dial: response")
-			return nil
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("the call was not answered: %w", err)
-	}
-	if err := d.Ack(ctx); err != nil {
-		return err
-	}
+	defer call.close()
+	d, med := call.dialog, call.media
 	answeredAt := time.Now()
 	log.Info().Msg("answered: recording")
 	writer, err := med.AudioWriter()
@@ -172,4 +120,78 @@ func dial(ctx context.Context, target, playFile, recordFile string, length time.
 	fmt.Printf("{\"answered\":true,\"seconds\":%.1f,\"recording\":%q,\"recordedSeconds\":%.1f}\n",
 		time.Since(answeredAt).Seconds(), recordFile, float64(len(recorded))/lineRate)
 	return nil
+}
+
+// testCall is a call this test caller placed and the far end answered.
+type testCall struct {
+	dialog *diago.DialogClientSession
+	media  *diago.DialogMedia
+	close  func()
+}
+
+// placeTestCall rings `target` with no account (see the top of this file) and answers once the
+// far end picks up and the call is acknowledged. PHONE_DIAL_FROM names the caller ("phonetest").
+func placeTestCall(ctx context.Context, target string) (*testCall, error) {
+	log := zerolog.Ctx(ctx)
+	var recipient sip.Uri
+	if err := sip.ParseUri(target, &recipient); err != nil {
+		return nil, fmt.Errorf("parse %q: %w", target, err)
+	}
+	var err error
+	// the host's SIP servers, as a phone finds them (aa.org.uk only has SRV records)
+	destination := net.JoinHostPort(recipient.Host, "5060")
+	if recipient.Port != 0 {
+		destination = net.JoinHostPort(recipient.Host, strconv.Itoa(recipient.Port))
+	} else if _, records, err := net.LookupSRV("sip", "udp", recipient.Host); err == nil && len(records) > 0 {
+		destination = net.JoinHostPort(records[0].Target, strconv.Itoa(int(records[0].Port)))
+	}
+	destinationHost, _, _ := net.SplitHostPort(destination)
+	bind := envOr("PHONE_DIAL_BIND", "")
+	if bind == "" {
+		if bind, err = localAddressTowards(destinationHost); err != nil {
+			return nil, err
+		}
+	}
+	port, _ := strconv.Atoi(envOr("PHONE_DIAL_PORT", "5072"))
+	// the public address in Contact and SDP, or the line's audio never reaches this caller
+	publicIP, publicPort, err := publicAddress(bind, port)
+	if err != nil {
+		return nil, fmt.Errorf("find the public address: %w", err)
+	}
+	ua, err := sipgo.NewUA(sipgo.WithUserAgent(envOr("PHONE_DIAL_FROM", "phonetest")), sipgo.WithUserAgentHostname(bind))
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (*testCall, error) { ua.Close(); return nil, err }
+	dg := diago.NewDiago(ua,
+		diago.WithLogger(diagoLogger()),
+		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: bind, BindPort: port, ExternalHost: publicIP, ExternalPort: publicPort}),
+		diago.WithMediaConfig(diago.MediaConfig{Codecs: lineCodecs}),
+	)
+	if err := dg.ServeBackground(ctx, func(d *diago.DialogServerSession) {}); err != nil {
+		return fail(err)
+	}
+	d, err := dg.NewDialog(recipient, diago.NewDialogOptions{})
+	if err != nil {
+		return fail(err)
+	}
+	d.InviteRequest.SetDestination(destination)
+	log.Info().Str("to", recipient.String()).Str("via", destination).Msg("dialling")
+	ringing, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	med, err := d.Invite(ringing, diago.InviteClientOptions{
+		OnResponse: func(res *sip.Response) error {
+			log.Info().Int("status", res.StatusCode).Str("reason", res.Reason).Msg("dial: response")
+			return nil
+		},
+	})
+	if err != nil {
+		d.Close()
+		return fail(fmt.Errorf("the call was not answered: %w", err))
+	}
+	if err := d.Ack(ctx); err != nil {
+		d.Close()
+		return fail(err)
+	}
+	return &testCall{dialog: d, media: med, close: func() { d.Close(); ua.Close() }}, nil
 }

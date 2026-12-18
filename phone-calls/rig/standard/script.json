@@ -1,0 +1,13 @@
+{
+  "openingTimeoutMs": 15000,
+  "replyTimeoutMs": 15000,
+  "replyEndSilenceMs": 900,
+  "replyMaxMs": 30000,
+  "hangupTimeoutMs": 8000,
+  "turns": [
+    { "say": "hello.wav" },
+    { "say": "question.wav" },
+    { "say": "story.wav", "interrupt": "interrupt.wav", "interruptAfterMs": 2500 },
+    { "say": "bye.wav", "expectHangup": true }
+  ]
+}

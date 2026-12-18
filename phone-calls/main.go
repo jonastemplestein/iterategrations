@@ -12,6 +12,11 @@
 //	                                         answered (8 kHz mono PCM16, after
 //	                                         PHONE_DIAL_PLAY_AFTER seconds, 6 by default), records
 //	                                         what comes back, and hangs up after `seconds` (40)
+//	jeeves-phone converse <sip-uri> <script.json> <out-dir>
+//	                                         a scripted test caller the same way: says the
+//	                                         script's lines in turn, talks over a reply or asks to
+//	                                         be hung up on where it says, and writes the call as
+//	                                         heard (stereo WAV) and its turn timings (converse.go)
 //
 // serve reads its account from the environment:
 //
@@ -86,6 +91,11 @@ func main() {
 			}
 		}
 		err = dial(ctx, os.Args[2], os.Args[3], os.Args[4], time.Duration(seconds)*time.Second)
+	case "converse":
+		if len(os.Args) < 5 {
+			usage()
+		}
+		err = converse(ctx, os.Args[2], os.Args[3], os.Args[4])
 	default:
 		usage()
 	}
@@ -95,7 +105,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: jeeves-phone serve | dial <sip-uri> <play.wav> <record.wav> [seconds]")
+	fmt.Fprintln(os.Stderr, "usage: jeeves-phone serve | dial <sip-uri> <play.wav> <record.wav> [seconds] | converse <sip-uri> <script.json> <out-dir>")
 	os.Exit(2)
 }
 
