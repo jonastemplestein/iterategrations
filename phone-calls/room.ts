@@ -32,8 +32,13 @@ import { randomUUID } from "node:crypto";
  *  what it asks. */
 export const VOICES = {
   "voice-gemini": { answer: "voice-gemini/answered" },
+  "voice-gemini-duplex": { answer: "voice-gemini-duplex/answered" },
   "voice-openai": { answer: "voice-openai/commented" },
+  "voice-grok": { answer: "voice-grok/answered" },
+  "voice-muse": { answer: "voice-muse/answered" },
 } as const;
+export const isVoice = (value: unknown): value is Voice =>
+  typeof value === "string" && Object.hasOwn(VOICES, value);
 export type Voice = keyof typeof VOICES;
 
 const PHONE_CHANGED = "call/phone-changed";
@@ -99,7 +104,7 @@ type PhoneLegs = {
 const PHONE_LEG_WORKER = process.env.PHONE_LEG_WORKER === "stdlib" ? "stdlib" : "calls";
 const phoneLegs = (mind: RoomMind): PhoneLegs => mind[PHONE_LEG_WORKER];
 
-export type VoiceChoice = { voice: Voice; voiceSource: "room" | "sales" | "fallback" };
+export type VoiceChoice = { voice: Voice; voiceSource: "line" | "room" | "sales" | "fallback" };
 
 /** A phone asks for the same provider as the room's Add voice agent control.
  *  The room owns the particular voice and style. Bound the wait for old minds
@@ -111,8 +116,7 @@ export async function roomVoice(mind: RoomMind, path: string): Promise<VoiceChoi
       mind.cd(path).facets.get("call").defaultVoice(),
       new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), 1000))),
     ]);
-    if (choice === "voice-openai" || choice === "voice-gemini")
-      return { voice: choice, voiceSource: "room" };
+    if (isVoice(choice)) return { voice: choice, voiceSource: "room" };
   } catch {
     // A voice preference lookup must not prevent the phone from being answered.
   } finally {

@@ -50,7 +50,7 @@ import { z } from "zod";
 import {
   openRoom,
   roomVoice,
-  VOICES,
+  isVoice,
   type RoomMind,
   type RoomPhone,
   type RoomSetup,
@@ -148,7 +148,23 @@ const SALES_LINES = new Set(
 const SALES_SOURCE = "sales-calls.md";
 /** A sales line without an explicit voice keeps its original provider. */
 const SALES_VOICE: Voice = "voice-gemini";
-const isVoice = (name: string): name is Voice => Object.hasOwn(VOICES, name);
+
+/** A voice AI per line (PHONE_CALLS_LINE_VOICES: JSON of the line's digits with country code to a
+ *  voice of VOICES, `{"447441108465":"voice-gemini"}`), so each number is one model to talk to.
+ *  It wins over the room's own choice; a line not named keeps the room's. */
+const LINE_VOICES: ReadonlyMap<string, Voice> = new Map(
+  Object.entries(
+    JSON.parse(process.env.PHONE_CALLS_LINE_VOICES || "{}") as Record<string, unknown>,
+  ).map(([line, voice]) => {
+    if (!isVoice(voice))
+      throw new Error(`PHONE_CALLS_LINE_VOICES: ${line}: no voice ${String(voice)}`);
+    return [line.replace(/\D/g, ""), voice];
+  }),
+);
+const lineVoice = (line: { number: string }): VoiceChoice | undefined => {
+  const voice = LINE_VOICES.get(line.number.replace(/\D/g, ""));
+  return voice && { voice, voiceSource: "line" };
+};
 type SalesRoute = {
   mode: "sales";
   profile: "sales";
@@ -1001,7 +1017,9 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
     // a call that came in rings in the room until it is picked up; a phone that joins again is
     // back in it at once
     ringing: current.direction === "in" || resumed,
-    choice: current.sales ? { voice: current.sales.voice, voiceSource: "sales" } : current.choice,
+    choice: current.sales
+      ? { voice: current.sales.voice, voiceSource: "sales" }
+      : (lineVoice(current.line) ?? current.choice),
     // said by the room once the person is there to hear it: a caller at once, a person this lend
     // rang after their own "hello?" (an opening said at once talked over it, 8 Dec 2026)
     ...(!resumed && current.opening && { opening: current.opening }),
@@ -1666,7 +1684,8 @@ export default async function provide(connection: { itx: Mind }) {
             ...(route.mode === "sales"
               ? { source: route.source, voice: route.voice, voiceSource: "sales" }
               : route.client && /^\d{6,15}$/.test(from)
-                ? await (preview ??= roomVoice(connection.itx, "/agents/voice/" + route.client))
+                ? (lineVoice(line) ??
+                  (await (preview ??= roomVoice(connection.itx, "/agents/voice/" + route.client))))
                 : {}),
           };
         } catch (error) {
