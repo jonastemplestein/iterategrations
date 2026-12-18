@@ -27,25 +27,26 @@ type recorder struct {
 
 func newRecorder() *recorder { return &recorder{start: time.Now()} }
 
-// since is the samples elapsed since the recording started.
-func (r *recorder) since() int { return int(time.Since(r.start).Milliseconds()) * lineRate / 1000 }
+func (r *recorder) sampleAt(at time.Time) int {
+	return int(at.Sub(r.start).Milliseconds()) * lineRate / 1000
+}
 
 // heard places a packet from the line by its RTP timestamp, so network jitter does not move it.
 func (r *recorder) heard(timestamp uint32, samples []int16) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.inSeen {
-		r.inSeen, r.inFirst, r.inBase = true, timestamp, r.since()
+		r.inSeen, r.inFirst, r.inBase = true, timestamp, r.sampleAt(time.Now())
 	}
 	r.in = placeSamples(r.in, r.inBase+int(int32(timestamp-r.inFirst)), samples)
 }
 
 // sent adds a packet sent to the line. Packets follow each other, but a late tick (the ticker
-// drops ticks it cannot deliver) lands where the clock says.
-func (r *recorder) sent(samples []int16) {
+// drops ticks it cannot deliver) lands when the write finished, even if the recorder was busy.
+func (r *recorder) sent(written time.Time, samples []int16) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := r.since()
+	now := r.sampleAt(written)
 	if !r.outSeen || now > r.outAt+2*lineFrameSamples {
 		r.outSeen, r.outAt = true, now
 	}

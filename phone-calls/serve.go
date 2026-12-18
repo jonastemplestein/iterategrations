@@ -553,16 +553,22 @@ func (s *server) sendLoop(lc *liveCall, writer *diago.DTMFWriter) {
 		for i, sample := range samples {
 			payload[i] = alawEncode(sample)
 		}
-		if rec := lc.rec.Load(); rec != nil {
-			rec.sent(samples)
+		// Never wait for the recording lock between the end check and
+		// the line write. Only the frames accepted by the line belong in it.
+		if lc.ended.Load() {
+			return
 		}
 		_, err := writer.Write(payload)
-		lc.voice.wrote(time.Now(), queued, err)
+		written := time.Now()
+		lc.voice.wrote(written, queued, err)
 		if err != nil {
 			if !lc.ended.Load() {
 				s.log.Warn().Err(err).Str("call_id", lc.id).Msg("audio to the line failed")
 			}
 			return
+		}
+		if rec := lc.rec.Load(); rec != nil {
+			rec.sent(written, samples)
 		}
 	}
 }

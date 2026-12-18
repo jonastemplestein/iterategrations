@@ -262,10 +262,10 @@ func converse(ctx context.Context, target, scriptPath, outDir string) error {
 			for i, sample := range frame {
 				payload[i] = alawEncode(sample)
 			}
-			rec.sent(frame)
 			if _, err := writer.Write(payload); err != nil {
 				return
 			}
+			rec.sent(time.Now(), frame)
 		}
 	}()
 	hungUp := call.dialog.Context().Done()

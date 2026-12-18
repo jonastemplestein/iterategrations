@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/emiago/diago"
@@ -292,10 +293,18 @@ func TestRejectedCallGoesToTheLinesFallback(t *testing.T) {
 
 func TestAnsweredCallWithNoAudioIsEnded(t *testing.T) {
 	h := newHarness(t, nil)
-	go func() { _, _, _ = h.dial(h.ctx) }() // a caller that sends nothing
+	// Wait for the silent caller before the next harness sets the shared media logger.
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := h.dial(h.ctx)
+		done <- err
+	}()
 	incoming := h.expect("incoming")
 	h.server.handle(serveInput{Answer: incoming["callId"].(string)})
 	h.expect("answered")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 	if ended := h.expect("ended"); ended["reason"] != noAudio {
 		t.Fatalf("ended %v", ended)
 	}
@@ -500,4 +509,74 @@ func TestSendDTMF(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.expect("ended")
+}
+
+type lineSink func([]byte) (int, error)
+
+func (f lineSink) Write(p []byte) (int, error) { return f(p) }
+
+func TestEndWhileRecorderBusy(t *testing.T) {
+	call := &liveCall{voice: newVoiceQueue(), done: make(chan struct{})}
+	call.voice.push(make([]byte, 2*startPlayingAfterSamples))
+	rec := newRecorder()
+	call.rec.Store(rec)
+	var late, sent int
+	med := new(diago.DialogMedia)
+	med.SetAudioWriter(lineSink(func(p []byte) (int, error) {
+		if call.ended.Load() {
+			late++
+		}
+		sent++
+		return len(p), nil
+	}))
+	writer, err := med.AudioWriterDTMF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the same lock as a recording flush. Close the call after the
+	// first frame leaves the voice queue and before allowing recording.
+	rec.mu.Lock()
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); new(server).sendLoop(call, writer) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for call.voice.snapshot().FramesPlayed == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	call.ended.Store(true)
+	close(call.done)
+	rec.mu.Unlock()
+	<-stopped
+	if call.voice.snapshot().FramesPlayed == 0 || late != 0 {
+		t.Fatalf("dequeued %d, sent %d, sent after end %d", call.voice.snapshot().FramesPlayed, sent, late)
+	}
+}
+
+func TestRecordingCountsDeliveredAudio(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		call := &liveCall{voice: newVoiceQueue(), done: make(chan struct{})}
+		rec := newRecorder()
+		call.rec.Store(rec)
+		med := new(diago.DialogMedia)
+		n := 0
+		med.SetAudioWriter(lineSink(func(p []byte) (int, error) {
+			n++
+			if n == 1 {
+				return len(p), nil
+			}
+			return 0, fmt.Errorf("closed")
+		}))
+		writer, err := med.AudioWriterDTMF()
+		if err != nil {
+			t.Fatal(err)
+		}
+		log := zerolog.Nop()
+		s := server{log: &log}
+		go s.sendLoop(call, writer)
+		synctest.Wait()
+		time.Sleep(3 * frameMs * time.Millisecond)
+		synctest.Wait()
+		if n != 2 || call.voice.snapshot().WriteErrors != 1 || rec.outAt != 2*lineFrameSamples {
+			t.Fatalf("writes %d, errors %d, recording ends at %d samples", n, call.voice.snapshot().WriteErrors, rec.outAt)
+		}
+	})
 }
