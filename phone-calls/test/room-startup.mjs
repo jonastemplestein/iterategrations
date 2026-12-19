@@ -12,6 +12,42 @@ const options = (signal) => ({
   setup: {},
   signal,
 });
+
+// Either the voice or the receipt for requesting it can arrive first.
+for (const status of ["pending", "live", "ended", "accepted"]) {
+  const receipt = defer();
+  let deliver;
+  const test = await openRoom(
+    {
+      calls: { phoneLeg: async () => ({ wsUrl: "unused" }) },
+      cd: () => ({
+        subscribe: async ({ target }) => {
+          deliver = target;
+          return { [Symbol.dispose]() {} };
+        },
+        append: async ({ type }) => (type === "voice/session-requested" ? receipt.promise : []),
+      }),
+    },
+    { ...options(), hooks: { voiceEnded() {} } },
+  );
+  const requested = test.voice("test", 30);
+  const phase = (phase) => ({
+    type: "voice/session-changed",
+    payload: { facet: "voice-openai", session: "next", phase },
+  });
+  if (status !== "pending") deliver([phase("live")]);
+  if (status === "accepted") {
+    receipt.resolve([]);
+    await requested;
+  } else {
+    if (status === "ended") deliver([phase("ended")]);
+    await assert.rejects(requested, status === "ended" ? /voice ended/ : /did not come/);
+    receipt.reject(new Error("late write failure"));
+  }
+  if (status === "live" || status === "accepted") deliver([phase("ended")]);
+  await test.end("done");
+}
+
 const first = defer();
 const callback = defer();
 const events = [];

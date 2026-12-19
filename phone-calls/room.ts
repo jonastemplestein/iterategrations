@@ -469,8 +469,8 @@ export async function openRoom(
     if (type === SESSION_CHANGED && payload.facet === voiceAi) {
       const session = typeof payload.session === "string" ? payload.session : "";
       if (!session || ended.has(session)) return;
-      if (payload.phase === "connecting") waiting?.began.add(session);
-      else if (payload.phase === "live") {
+      if (payload.phase === "connecting" || payload.phase === "live") waiting?.began.add(session);
+      if (payload.phase === "live") {
         if (!sessions.includes(session)) sessions.push(session);
         waiting?.ready();
       } else if (payload.phase === "ended") {
@@ -633,29 +633,31 @@ export async function openRoom(
     stats,
     async voice(instructions, timeoutMs) {
       if (over) throw new Error("the phone has left the call");
+      // Readiness may arrive before the write receipt. Either can still fail until both arrive.
       const came = Promise.withResolvers<void>();
+      const failure = Promise.withResolvers<never>();
       const mine = {
         began: new Set<string>(),
-        ready: () => came.resolve(),
-        failed: (error: Error) => came.reject(error),
+        ready: came.resolve,
+        failed: failure.reject,
       };
       waiting = mine;
       const timer = setTimeout(
         () =>
-          came.reject(
+          failure.reject(
             new Error(`the voice did not come on the call within ${String(timeoutMs / 1000)} s`),
           ),
         timeoutMs,
       );
       try {
         setup.voiceRequestedMs = elapsed();
-        await link.cd(path).append({
+        const receipt = link.cd(path).append({
           type: SESSION_REQUESTED,
           // a phone call is one person: a goodbye both sides have said ends it (GPT-Live hangs
           // up only in this mode; the others hang up with their own tool either way)
           payload: { facet: voiceAi, endOnGoodbye: true, ...(instructions && { instructions }) },
         });
-        await came.promise;
+        await Promise.race([failure.promise, Promise.all([receipt, came.promise])]);
       } finally {
         clearTimeout(timer);
         if (waiting === mine) waiting = null;

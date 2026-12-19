@@ -1095,8 +1095,9 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
           .then(() =>
             isSales(current) ? undefined : noteForAgent(mind, current, resumedNote(current, again)),
           )
-          .then(() => bringVoice(current, room!, true, again))
+          .then(() => (mine() ? bringVoice(current, room!, true, again) : undefined))
           .catch((error: unknown) => {
+            if (!mine()) return;
             console.error(`phone-calls: the voice could not be brought back: ${String(error)}`);
             tell(current.line, { hangup: true });
           });
@@ -1113,7 +1114,7 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
           return;
         }
         cancelGoodbye(current);
-        current.reconnects += 1;
+        const attempt = ++current.reconnects;
         current.metrics.voiceEnds.push(`the room lost the phone: ${why}`);
         console.error(`phone-calls: the call's room lost the phone (${why}); joining it again`);
         const lost = room!;
@@ -1126,6 +1127,7 @@ async function connectRoom(mind: Mind, current: ActiveCall, resumed: boolean): P
           .then(() => new Promise((resolve) => setTimeout(resolve, ROOM_SETTLES_MS)))
           .then(() => (current.over ? undefined : connectRoom(itx ?? mind, current, true)))
           .catch((error: unknown) => {
+            if (current.over || current.reconnects !== attempt) return;
             console.error(`phone-calls: the phone could not join again: ${String(error)}`);
             tell(current.line, { hangup: true });
           });

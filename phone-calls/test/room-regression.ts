@@ -313,6 +313,50 @@ try {
   assert.equal(ofLost("call-ended")[0]!.payload.answered, false);
   assert.equal(ofLost("call-received").length, 1);
 
+  // A recovery failure belongs to the original call even when the same caller rings back.
+  const receive = async (callId: string) => {
+    lineSays({ event: "incoming", callId, number: member });
+    await until("answered " + callId, () => {
+      const call = bridge.status();
+      return call?.callId === callId && call.answered;
+    });
+  };
+  await receive("a");
+  const recovery = rooms.holdNextVoice();
+  const count = on("voice/session-requested").length;
+  rooms.endVoice(room, "interrupted");
+  await until("original recovery", () => on("voice/session-requested").length > count);
+  await end();
+  await receive("b");
+  const next = rooms.sockets().at(-1)!;
+  await until("second stream starts", () => next.sent.some((m) => m.event === "start"));
+  const before = heard().length;
+  const commands = () => heard().slice(before);
+  const hungUp = () => commands().some((e) => e.hangup);
+  recovery.reject(new Error("the previous voice failed"));
+  await moment(0);
+  next.says({ event: "clear" });
+  await until("next line command", () => commands().some((e) => e.clear || e.hangup));
+  assert.equal(hungUp(), false, "stale recovery sent a hangup");
+
+  // Lose the replacement phone while its voice receipt is pending. The next attempt owns the line.
+  const losePhone = () => {
+    const leg = phones("ringing").at(-1)!.payload.leg;
+    mind.say(room, [
+      { type: "call/phone-changed", payload: { leg, state: "ended", why: "closed" } },
+    ]);
+  };
+  const asks = on("voice/session-requested").length;
+  const apologies = on("voice/say").length;
+  const rejoin = rooms.holdNextVoice();
+  losePhone();
+  await until("first rejoin", () => on("voice/session-requested").length > asks);
+  losePhone();
+  await until("second rejoin", () => on("voice/say").length > apologies || hungUp());
+  assert.equal(hungUp(), false, "lost replacement ended the next attempt");
+  rejoin.reject(new Error("late receipt"));
+  await end();
+
   console.log(
     "PASS: a call in a room: ringing with its opening, the voice with the brief, audio both ways, hung up from the call, a failed voice and a lost phone come back, a placed call dials then rings, a stranger's message is one mail and a test line's says so, a call whose link was lost has its end on the log",
   );

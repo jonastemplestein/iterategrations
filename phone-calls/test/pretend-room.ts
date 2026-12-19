@@ -58,6 +58,7 @@ export function pretendRoomMind(defaultVoice: () => Promise<unknown> = async () 
   /** The voice session on each room, while it is live, and the voice AI that it is of. */
   const sessions = new Map<string, { session: string; facet: unknown }>();
   let asked = 0;
+  let heldVoice: Promise<never> | undefined;
   const endSession = (path: string, why: string) => {
     const live = sessions.get(path);
     if (!live) return;
@@ -87,6 +88,11 @@ export function pretendRoomMind(defaultVoice: () => Promise<unknown> = async () 
             await context.append(event);
             appended.push({ ...event, offset: mind.events.length });
             if (event.type === "voice/session-requested") {
+              if (heldVoice) {
+                const pending = heldVoice;
+                heldVoice = undefined;
+                return pending;
+              }
               const session = `oai-${String(++asked)}`;
               const facet = event.payload.facet;
               setTimeout(() => {
@@ -114,6 +120,11 @@ export function pretendRoomMind(defaultVoice: () => Promise<unknown> = async () 
     itx,
     created,
     sockets: () => PretendSocket.all,
+    holdNextVoice() {
+      const receipt = Promise.withResolvers<never>();
+      heldVoice = receipt.promise;
+      return receipt;
+    },
     /** The voice on `path` asks the call's agent for something. */
     ask: (path: string, id: string, request?: string) =>
       mind.say(path, [
