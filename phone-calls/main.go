@@ -1,10 +1,9 @@
-// jeeves-phone — real phone calls on an Andrews & Arnold VoIP number, for an iterate mind's
-// voice agent: the number registered as a SIP phone, its calls carried as the WhatsApp bridge
-// carries WhatsApp's (whatsapp-calls/serve.go), so one lend's code drives either.
+// jeeves-phone registers one Andrews & Arnold SIP line per process. Both
+// TypeScript adapters use bridge.ts to route commands to the right call.
 //
-//	jeeves-phone serve                       stay registered: place calls and be rung, with the
+//	jeeves-phone line                       stay registered: place calls and be rung, with the
 //	                                         calls' audio over stdin and stdout (serve.go): what
-//	                                         calls.ts drives
+//	                                         bridge.ts drives
 //	jeeves-phone dial <sip-uri> <play.wav> <record.wav> [seconds]
 //	                                         a test caller with no account: rings the URI (for
 //	                                         sip:+44…@aa.org.uk, Andrews & Arnold's free route into
@@ -18,7 +17,7 @@
 //	                                         be hung up on where it says, and writes the call as
 //	                                         heard (stereo WAV) and its turn timings (converse.go)
 //
-// serve reads its account from the environment:
+// line reads its account from the environment:
 //
 //	PHONE_SIP_NUMBER         the number in E.164, the registration's username (+447700900000)
 //	PHONE_SIP_PASSWORD_FILE  a file holding the number's SIP password (never the password itself)
@@ -75,7 +74,7 @@ func main() {
 	traceSIP(&logger, os.Getenv("PHONE_SIP_TRACE"))
 	var err error
 	switch os.Args[1] {
-	case "serve":
+	case "line":
 		var conf lineConfig
 		if conf, err = lineConfigFromEnv(); err == nil {
 			err = serve(ctx, conf)
@@ -105,7 +104,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: jeeves-phone serve | dial <sip-uri> <play.wav> <record.wav> [seconds] | converse <sip-uri> <script.json> <out-dir>")
+	fmt.Fprintln(os.Stderr, "usage: jeeves-phone line | dial <sip-uri> <play.wav> <record.wav> [seconds] | converse <sip-uri> <script.json> <out-dir>")
 	os.Exit(2)
 }
 

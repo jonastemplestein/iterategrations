@@ -1,9 +1,9 @@
-// calls.test.ts — the phone lend over a pretend `jeeves-phone serve` (fake-bridge.mjs) and a
+// calls.test.ts — the phone lend over a pretend `jeeves-phone line` (fake-bridge.mjs) and a
 // pretend mind: a caller the line does not vouch for, and a stranger, are turned away; a known
 // caller gets its voice call first, a press on that caller's own voice gadget (provisioned once),
 // and is picked up only then, with that caller's greeting and a
-// brief that says the caller is unverified; a note in kv (the phone's, else WhatsApp's) changes
-// the greeting; nothing is picked up or placed while a WhatsApp call is in progress; a placed call
+// brief that says the caller is unverified; a note in kv (the phone's own, never WhatsApp's) changes
+// the greeting and the brief; nothing is picked up or placed while a WhatsApp call is in progress; a placed call
 // rings once its voice is on the line and reports to the agent that asked; the test caller is
 // picked up and marked as a test. A call carries over to a new link when the old one is lost, and
 // is hung up once both sides have said goodbye. A call keeps its agent ready from before the phone
@@ -61,6 +61,26 @@ test("phone calls in and out, with an unverified caller ID and one call at a tim
         event.path === `/agents/voice/${client}`,
     )!.payload.content as string;
 
+  const checkMedia = async (callId: string) => {
+    const { path, payload } = mind.events.findLast(
+      (event) => event.type === "events.iterate.com/voice-agent/call-started",
+    )!;
+    const { activation } = payload;
+    const before = bridgeHeard().length;
+    const type = "events.iterate.com/voice-agent/speaker-frame";
+    const pcm = "AAA=";
+    mind.say(path, [
+      { type, payload: { activation, pcm, clearSpeakerBufferBeforeFrame: true } },
+      { type, payload: { activation, pcm: "", lastFrameOfAnswer: true } },
+    ]);
+    await until("the last speaker frame", () => bridgeHeard().length >= before + 3);
+    assert.deepEqual(bridgeHeard().slice(before), [
+      { callId, clear: true },
+      { callId, pcm },
+      { callId, last: true },
+    ]);
+  };
+
   // a caller the line does not vouch for, claiming a known number: turned away
   lineSays({
     event: "incoming",
@@ -109,6 +129,7 @@ test("phone calls in and out, with an unverified caller ID and one call at a tim
   assert.match(briefOf("phone-447700900001"), /a caller's number can be faked/);
   assert.equal(JSON.parse(mind.notes.get("calls/busy")!).lend, "phoneCalls");
   assert.equal(lent.status()?.with, "+447700900001");
+  await checkMedia("in-2");
   lineSays({ event: "ended", callId: "in-2", reason: "the person hung up", answered: true });
   const ended = await until("the call's end", () => recorded("call-ended")[0]);
   assert.equal(ended.payload.from, "+447700900001");
@@ -119,7 +140,7 @@ test("phone calls in and out, with an unverified caller ID and one call at a tim
   assert.equal(lent.status(), null);
   await until("the busy flag cleared", () => !mind.notes.has("calls/busy"));
 
-  // notes: WhatsApp's is read when the phone has none; the phone's own wins
+  // notes: only the phone's own is read; WhatsApp's opening and brief never reach a phone call
   mind.notes.set(
     "whatsapp-calls/answer/447700900002",
     JSON.stringify({
@@ -129,15 +150,24 @@ test("phone calls in and out, with an unverified caller ID and one call at a tim
     }),
   );
   lineSays({ event: "incoming", callId: "in-3", number: "447700900002", from: "+447700900002" });
-  await until("the WhatsApp note's greeting", () => spoken().length === 2);
-  assert.equal(spoken()[1]![1], "The WhatsApp note.");
-  assert.match(briefOf("phone-447700900002"), /Brief from WhatsApp\./);
+  await until("the phone's own greeting", () => spoken().length === 2);
+  assert.notEqual(spoken()[1]![1], "The WhatsApp note.");
+  assert.doesNotMatch(briefOf("phone-447700900002"), /Brief from WhatsApp\./);
   lineSays({ event: "ended", callId: "in-3", reason: "the person hung up", answered: true });
   await until("its end", () => recorded("call-ended").length === 2);
-  mind.notes.set("phone-calls/answer/447700900002", JSON.stringify({ opening: "The phone note." }));
+  mind.notes.set(
+    "phone-calls/answer/447700900002",
+    JSON.stringify({
+      opening: "The phone note.",
+      brief: "Brief from the phone.",
+      until: "2999-01-01T00:00:00Z",
+    }),
+  );
   lineSays({ event: "incoming", callId: "in-4", number: "447700900002", from: "+447700900002" });
   await until("the phone note's greeting", () => spoken().length === 3);
   assert.equal(spoken()[2]![1], "The phone note.");
+  assert.match(briefOf("phone-447700900002"), /Brief from the phone\./);
+  assert.doesNotMatch(briefOf("phone-447700900002"), /WhatsApp note|Brief from WhatsApp/);
   lineSays({ event: "ended", callId: "in-4", reason: "the person hung up", answered: true });
   await until("its end", () => recorded("call-ended").length === 3);
 
@@ -163,7 +193,8 @@ test("phone calls in and out, with an unverified caller ID and one call at a tim
     opening: "Good evening, ma'am.",
     reportTo: "/agents/family-chief-of-staff",
   });
-  assert.equal(placed.callId, "out-1");
+  assert.ok(placed.callId);
+  assert.equal(bridgeHeard().find((cmd) => cmd.call)?.callId, placed.callId);
   assert.equal(placed.streamPath, "/agents/voice/phone-447700900002");
   assert.match(
     briefOf("phone-447700900002"),
@@ -175,8 +206,15 @@ test("phone calls in and out, with an unverified caller ID and one call at a tim
     ["/voice/phone-447700900002", "Good evening, ma'am."],
     "a household number hears no recording notice",
   );
-  assert.deepEqual(lent.hangup(), { hungUp: true, callId: "out-1" });
+  await checkMedia(placed.callId);
+  lent.dtmf(placed.callId, "5");
+  assert.deepEqual(lent.hangup(placed.callId), { hungUp: true, callId: placed.callId });
   await until("the report", () => mind.messages[0]);
+  assert.equal(bridgeHeard().findLast((cmd) => cmd.hangup)?.callId, placed.callId);
+  assert.deepEqual(
+    bridgeHeard().find((cmd) => cmd.dtmf),
+    { callId: placed.callId, dtmf: "5" },
+  );
   assert.equal(mind.messages[0]!.to, "/agents/family-chief-of-staff");
   assert.match(
     mind.messages[0]!.text,
@@ -227,7 +265,7 @@ test("a call carries over a lost link, and ends once both sides have said goodby
     second.reads.find((row) => row.path === path),
   );
   assert.equal(read.afterOffset, 40, "it reads the log after the last fact the old link delivered");
-  lineSays({ event: "mic", pcm: Buffer.alloc(32).toString("base64") });
+  lineSays({ event: "mic", callId: "in-7", pcm: Buffer.alloc(32).toString("base64") });
   await until("a microphone frame over the new link", () =>
     second.events.find((event) => event.type === "events.iterate.com/voice-agent/mic-frame"),
   );
@@ -247,6 +285,7 @@ test("a call carries over a lost link, and ends once both sides have said goodby
   said("answer-transcribed", "Of course, sir. It is done. Goodbye.", 44);
   said("utterance-transcribed", "Cheers, bye.", 45);
   await until("the backstop's hang-up", () => hangUps() === before + 1);
+  assert.equal(bridgeHeard().findLast((cmd) => cmd.hangup)?.callId, "in-7");
   const ended = await until("the call's end", () =>
     second.events.find(
       (event) => event.type === "phone-calls/call-ended" && event.payload.callId === "in-7",
@@ -279,7 +318,7 @@ test("a call to someone outside the household opens with the recording notice", 
       event.type === "events.iterate.com/agent/context-added" && event.path === placed.streamPath,
   )!;
   assert.match(brief.payload.content, /This call is recorded, and your opening told them so/);
-  lent.hangup();
+  lent.hangup(placed.callId);
   await until("its end", () =>
     mind.events.find((event) => event.type === "phone-calls/call-ended"),
   );
@@ -334,7 +373,7 @@ test("a call keeps its agent ready from before the phone rings until it ends", a
   await until("a wait after it", () => waits().length === 3);
 
   // the call ends: the open wait lapses, and nothing more is asked
-  lent.hangup();
+  lent.hangup(callId);
   await until("the end", () =>
     mind.events.find(
       (event) => event.type === "phone-calls/call-ended" && event.payload.callId === callId,
@@ -370,7 +409,7 @@ test("a lost link never spins: an ask that cannot be sent waits its turn, and th
   await new Promise((resolve) => setTimeout(resolve, 2_500));
   // the ask before the ring, the one at the pick-up, and about one a second after them
   assert.ok(asked.length >= 3 && asked.length <= 5, `asked ${String(asked.length)} times in 2.5 s`);
-  assert.deepEqual(lent.hangup(), { hungUp: true, callId });
+  assert.deepEqual(lent.hangup(callId), { hungUp: true, callId });
   await until("the end", () =>
     mind.events.find(
       (event) => event.type === "phone-calls/call-ended" && event.payload.callId === callId,

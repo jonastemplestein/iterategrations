@@ -9,9 +9,9 @@ a SIP phone from your computer.
 - **In**: a person the lend answers rings the number, and the call is picked up. Anyone else is
   turned away, to the number's own fallback (voicemail, if the number has it).
 
-It is [WhatsApp calls](../whatsapp-calls) with a phone line in place of WhatsApp: `calls.ts` is a
-copy of that lend (the same calls, voice, notes and records, under `phone-calls/*`), and
-`jeeves-phone serve` speaks that bridge's protocol on stdin and stdout. Each call is a press on the
+Both adapters use the same `jeeves-phone line` process. Each command names the call it
+belongs to. With `calls-iterate.ts`, the phone joins the caller's room using `itx.calls.phoneLeg`.
+With `calls.ts`, each call is a press on the
 person's own voice gadget, `phone-<the other person's digits>`, provisioned once and kept (for a
 person the lend answers, when it starts, so their first call does not wait for it): its agent at
 `/agents/voice/phone-<digits>` keeps every call with that person. The voice is on the line before
@@ -31,21 +31,26 @@ as any number.
 
 ## Run it
 
-You need Go 1.25 or later, Node 22.18 or later, an `iterate` CLI with `provide`, a mind with the
-voice app installed on a build with `itx.voice.ensureVoiceDevice`, and this
-repository.
+You need Go 1.25.7 or later, Node 22.18 or later and an `iterate` CLI with `provide`.
+Use `calls-iterate.ts` on a mind with the Calls app. For the standalone voice app and
+`itx.voice.ensureVoiceDevice`, use `calls.ts` in the command below.
+
+Build the Go writer and run the TypeScript adapter from the same checkout. Keep
+`bridge.ts` and the adapter's local imports together. If you set `PHONE_CALLS_BIN`, point
+it to this build. Change the running provider only once all its lines are idle. A mind
+reconnect reuses the running writer. Restart the provider to load a new build.
 
 ```sh
 pnpm install
-cd phone-calls && pnpm bridge                      # go build -o jeeves-phone .
+pnpm --dir phone-calls bridge
 export PHONE_SIP_NUMBER=+447700900000              # the number, in E.164: the SIP username
 export PHONE_SIP_PASSWORD_FILE=~/.config/aa-sip-password   # a 0600 file with the number's password
 export PHONE_CALLS_ALLOWED=447700900001,447700900002       # who may be rung, and whose calls are picked up
 export PHONE_CALLS_ANSWER_WITH='{"447700900001":"At your service, sir.","default":"Hello."}'
-iterate provide phone-calls/calls.ts --name phoneCalls --mind <your mind>
+iterate provide phone-calls/calls-iterate.ts --name phoneCalls --mind example.com
 ```
 
-**Several numbers.** One lend can serve several numbers, each its own `jeeves-phone serve` on a
+**Several numbers.** One lend can serve several numbers, each its own `jeeves-phone line` on a
 SIP port of its own (`PHONE_SIP_PORT`, 5062, plus the number's place in the list):
 
 ```sh
@@ -62,8 +67,9 @@ across all the lines. Unset, `PHONE_SIP_NUMBER` and `PHONE_SIP_PASSWORD_FILE` ar
 person says nothing more: a live model is paid by the minute, and two voices once said goodbye in
 other words and stayed on the line.
 
-`PHONE_CALLS_ANSWER_WITH` falls back to `WHATSAPP_CALLS_ANSWER_WITH`. Keep it running with a loop,
-as for [WhatsApp](../whatsapp#run-it). `serve`'s other settings (`PHONE_SIP_PORT`, 5062;
+`PHONE_CALLS_ANSWER_WITH` is the phone's only greeting setting: a caller's digits, `test` for the
+test caller, then `default`, then "Hello.". No other integration's greeting is read. Keep the
+provider running with a restart loop. `line`'s other settings (`PHONE_SIP_PORT`, 5062;
 `PHONE_SIP_DOMAIN`; `PHONE_SIP_TRACE`, which logs every SIP message's first line by default) are
 in `main.go`.
 
@@ -72,13 +78,13 @@ voicemail that answers before the lend does (it picks up five or six seconds in,
 on the line), and a low price cap on outgoing calls.
 
 **Behind a NAT.** The line sends a call's ACK to the Contact of the answer and its audio to the
-address in the SDP, so both must be the public address: `serve` asks `stun.aa.net.uk` for it when
+address in the SDP, so both must be the public address: `line` asks `stun.aa.net.uk` for it when
 it starts and checks it every five minutes (it exits when it changed, and the lend starts it
 again). This needs a NAT that keeps a socket's port (most home routers do); `PHONE_SIP_EXTERNAL_HOST`
 sets the address by hand.
 
 A home router also forgets a quiet UDP mapping, often within a minute: then the line's calls stop
-at "183 Session progress" and never arrive. So while it is registered, `serve` sends a keepalive
+at "183 Session progress" and never arrive. So while it is registered, `line` sends a keepalive
 (CRLF CRLF, RFC 5626) from its SIP port to every IPv4 address of the registrar every 15 seconds,
 between the REGISTERs. `PHONE_SIP_KEEPALIVE_SECONDS` sets the interval; `0` turns the keepalives
 off.
@@ -110,18 +116,22 @@ const { callId, streamPath } = await itx.phoneCalls.call({
     "Why you are calling and the facts the call's agent needs: it cannot see your conversation.",
   reportTo: "/agents/chief-of-staff", // messaged what was said once the call ends
 }); // answers once the phone rings; the ring gives up after 45 s
-await itx.phoneCalls.status(); // { line, direction, with, answered, streamPath } or null
-await itx.phoneCalls.hangup();
+await itx.phoneCalls.status(); // { callId, line, direction, with, answered, streamPath } or null
+await itx.phoneCalls.dtmf(callId, "1");
+await itx.phoneCalls.hangup(callId);
 await itx.phoneCalls.lines(); // [{ number: "+447700900000", ready: true }, …], the default first
 ```
+
+Use the ID of the call you intend to control. A late command for a finished call returns
+`sent: false` or `hungUp: false` and leaves the next call alone.
 
 With several numbers, `call({ from: "07700 900001", … })` rings from that one (any usual spelling;
 the default line without it). A `from` that is not one of the lend's numbers, or a line that is not
 registered, is an error. A call to any of the numbers is picked up the same way, and its agent's
 brief says which number it is on.
 
-A note for a caller's next call is kv `phone-calls/answer/<digits>` (else WhatsApp's
-`whatsapp-calls/answer/<digits>`), `{ opening, brief, until }`. Every call leaves its facts on
+A note for a caller's next call is kv `phone-calls/answer/<digits>`, `{ opening, brief, until }`; a
+note saved for WhatsApp is not read. Every call leaves its facts on
 `/integrations/phone-calls`: `phone-calls/call-placed`, `call-received` (with `untrusted` and
 `reason` when the call was turned away), `call-answered` and `call-ended`, the WhatsApp lend's
 payloads (`metrics.bridge` counts 20 ms frames), each with `line`: the lend's number the call is on.
@@ -158,8 +168,9 @@ rang once they have said their hello. A voice that fails mid-call and a phone th
 (its socket closed) come back, twice at most, with an apology. When the room's code is replaced
 under a call (a deploy of the Calls app), the same phone joins it again, and the voice
 apologises if that took two seconds or more: `call-ended` counts these as `metrics.roomResets`.
-`PHONE_CALLS_LEND` names the lend when it is provided under another name than `phoneCalls`: a
-sales room's rule and the mark in kv `calls/busy` carry that name.
+For a named provider, set `PHONE_CALLS_LEND` to the same value as `--name` in that process.
+The CLI does not pass the name to the adapter. Without it, the adapter announces itself as
+the primary `phoneCalls` desk bridge. The sales room rule and `calls/busy` also use this name.
 
 One call at a time, WhatsApp's included: a call is not placed or picked up while
 `itx.whatsappCalls.status()` has one, and this lend keeps its own in kv `calls/busy`.
@@ -177,8 +188,7 @@ say -o hello.wav --data-format=LEI16@8000 "Hello Jeeves, this is a test call, pl
 ```
 
 `back.wav` is what the voice said. The test call is recorded with `test: true`, its context is
-`/agents/voice/phone-test/…`, and it reports to nobody. Andrews & Arnold's own codes test a
-placed call for free: `{"call":"*105"}` on `serve`'s stdin rings the speaking clock.
+`/agents/voice/phone-test/…`, and it reports to nobody.
 
 **A test of the real thing rings from one of your own lines** (`calls-iterate.ts`): another mind's
 number, or any line of yours that no person answers. Name them in `PHONE_CALLS_TEST_LINES` (digits

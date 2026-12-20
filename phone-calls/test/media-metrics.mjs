@@ -103,6 +103,42 @@ try {
   receive(audio);
   assert.equal(played.length, 3);
 
+  // An ordinary departure must leave other contributors and greetings alone.
+  const live = [],
+    retired = [];
+  const active = await open("in", {
+    audio: (_pcm, _ms, _until, source) => live.push(source?.liveSource),
+    retireLive: (id) => retired.push(id),
+    clear: () => assert.fail("a departure must not clear the line"),
+    rejoined() {},
+  });
+  await connect();
+  active.answered();
+  assert.equal(socket.sent[0].start.liveSources, true);
+  const a = "a".repeat(36),
+    b = "b".repeat(36);
+  const stream = (liveSource) => receive({ event: "media", media: { payload, liveSource } });
+  stream(a);
+  stream(b);
+  receive(audio);
+  stream(a);
+  assert(live[0] && live[1] && live[0] !== live[1]);
+  assert.deepEqual(live.slice(2), [undefined, live[0]]);
+  receive({ event: "retire", liveSource: a });
+  receive({ event: "retire", liveSource: a });
+  assert.deepEqual(retired, [live[0]]);
+  const old = socket;
+  old.onclose({ code: 1006 });
+  assert.deepEqual(retired, [live[0], live[1]]);
+  await tick();
+  await connect();
+  stream(b);
+  assert(live[4] && live[4] !== live[1]);
+  old.onmessage({ data: JSON.stringify({ event: "retire", liveSource: b }) });
+  assert.equal(retired.length, 2);
+  await active.end("test");
+  assert.deepEqual(retired, [live[0], live[1], live[4]]);
+
   const clock = globalThis.performance;
   let now = 0;
   try {

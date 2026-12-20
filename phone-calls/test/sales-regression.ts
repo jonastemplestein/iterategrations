@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 import {
   appendFileSync,
   existsSync,
@@ -21,6 +22,7 @@ const sales = "447700900011";
 const member = "447700900001";
 for (const number of [first, sales]) writeFileSync(join(passwords, number), "fake\n");
 Object.assign(process.env, {
+  PHONE_CALLS_LEND: "salesCalls",
   PHONE_CALLS_BIN: join(import.meta.dirname, "fake-bridge.mjs"),
   FAKE_BRIDGE_CONTROL: join(dir, "control-{line}.jsonl"),
   FAKE_BRIDGE_LOG: join(dir, "log-{line}.jsonl"),
@@ -49,19 +51,34 @@ try {
   let prompt =
     "# Sales\n\n## Opening\n\n> Hello, I am the sales AI.\n\n## Voice\n\n> voice-openai\n\nAsk for an email address for the waiting list.";
   const reads: string[] = [];
+  const routes: Promise<string>[] = [];
+  let reading: (() => void) | undefined;
+  let holdBusy: Promise<void> | undefined;
   const api = {
     ...rooms.itx,
     repos: {
       get: (path: string) => {
         assert.ok(path === "/repos/config" || path === "/repos/voice");
-        return { tip: async () => "test-commit", readFile: async () => prompt };
+        return {
+          tip: async () => "test-commit",
+          readFile: async () => {
+            reading?.();
+            return routes.shift() ?? prompt;
+          },
+        };
       },
     },
     kv: {
       ...mind.itx.kv,
       get: async (key: string) => {
         reads.push(key);
-        return mind.itx.kv.get(key);
+        const value = mind.itx.kv.get(key);
+        if (key === "calls/busy" && holdBusy) {
+          const held = holdBusy;
+          holdBusy = undefined;
+          await held;
+        }
+        return value;
       },
     },
   };
@@ -74,11 +91,18 @@ try {
   const ended = () => mind.events.filter((e) => e.type === "phone-calls/call-ended");
   const end = async () => {
     const count = ended().length;
-    bridge.hangup();
+    bridge.hangup(bridge.status()!.callId);
     await until("call ended", () => ended().length > count);
     for (const wait of mind.waits) wait.answer();
   };
   await until("both registered", () => bridge.lines().every((line) => line.ready));
+  // Reconnecting a named provider must leave the primary bridge's evidence intact.
+  await provide({ itx: api as never });
+  assert.equal(mind.events.filter((e) => e.type === "phone-calls/room-bridge-connected").length, 0);
+  assert.deepEqual(bridge.lines(), [
+    { number: `+${first}`, ready: true, mode: "default" },
+    { number: `+${sales}`, ready: true, mode: "sales" },
+  ]);
   assert.equal((await bridge.salesPolicy())?.maxSeconds, 600);
   assert.deepEqual((await bridge.salesPolicy())?.lines, [`+${sales}`]);
   // the dry run: each line's route for a caller, with no call
@@ -123,7 +147,7 @@ try {
   assert.deepEqual(rules[1]!.payload.match, ["itx", "agents", ["get", salesPath], "message"]);
   assert.deepEqual(rules[1]!.payload.target, [
     "itx",
-    "phoneCalls",
+    "salesCalls",
     ["salesMessage", client, { "@": true }],
   ]);
   await until("sales opening", () =>
@@ -219,6 +243,72 @@ try {
   await until("anonymous default rejected", () =>
     heard(first).some((e) => e.reject === "anonymous-default"),
   );
+
+  // The caller leaves while its prompt is loading. Both route lookups can
+  // complete in either order after the next ring on the same line.
+  for (const order of ["old-first", "new-first", "old-error"]) {
+    const a = Promise.withResolvers<string>();
+    const b = Promise.withResolvers<string>();
+    routes.push(a.promise, b.promise);
+    const old = order + "-A";
+    const fresh = order + "-B";
+    lineSays(sales, { event: "incoming", callId: old, number: member });
+    await until("first lookup", () => routes.length === 1);
+    lineSays(sales, { event: "ended", callId: old, answered: false });
+    lineSays(sales, { event: "incoming", callId: fresh, number: member });
+    await until("replacement lookup", () => routes.length === 0);
+    if (order === "old-first") a.resolve(prompt);
+    b.resolve(prompt);
+    const decision = await until("answer or rejection", () =>
+      heard(sales).find((e) => [old, fresh].includes(e.answer || e.reject)),
+    );
+    assert.equal(decision.answer, fresh, order);
+    if (order === "old-error") a.reject(new Error("old route failed"));
+    else if (order === "new-first") a.resolve(prompt);
+    await end();
+    assert.ok(!heard(sales).some((e) => e.answer === old || e.reject === old));
+    assert.ok(
+      !mind.events.some((e) => e.type === "phone-calls/call-received" && e.payload.callId === old),
+    );
+  }
+
+  // Finish A's read of its busy record only after B has published a new one.
+  const busy = Promise.withResolvers<void>();
+  for (const callId of ["busy-A", "busy-B"]) {
+    lineSays(sales, { event: "incoming", callId, number: member });
+    await until(callId, () => heard(sales).some((e) => e.answer === callId));
+    if (callId === "busy-A") {
+      holdBusy = busy.promise;
+      await end();
+      assert.equal(holdBusy, undefined);
+    }
+  }
+  const replacement = mind.notes.get("calls/busy");
+  assert.ok(replacement);
+  busy.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(mind.notes.get("calls/busy"), replacement, "late cleanup cleared the new caller");
+  await end();
+
+  // The original room deadline includes a stalled first lookup.
+  const route = Promise.withResolvers<string>();
+  const started = Promise.withResolvers<void>();
+  routes.push(route.promise);
+  reading = started.resolve;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    lineSays(sales, { event: "incoming", callId: "stalled", number: member });
+    await started.promise;
+    mock.timers.tick(11_999);
+    assert.equal(bridge.status()?.callId, "stalled");
+    mock.timers.tick(1);
+    assert.equal(bridge.status(), null, "unresolved route held the line after the deadline");
+  } finally {
+    reading = undefined;
+    mock.timers.reset();
+  }
+  await until("stalled route rejected", () => heard(sales).some((e) => e.reject === "stalled"));
+  route.resolve(prompt);
 
   prompt = "# Broken prompt";
   const priorProvisioned = rooms.created.length;

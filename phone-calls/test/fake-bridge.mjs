@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A pretend `jeeves-phone serve` for calls.test.ts: it speaks serve.go's lines with no phone line
+// A pretend `jeeves-phone line` for calls.test.ts: it speaks serve.go's lines with no phone line
 // behind it. What calls.ts writes to it is logged to $FAKE_BRIDGE_LOG (one JSON line each), and
 // each line the test appends to $FAKE_BRIDGE_CONTROL is said as an event of the line's side (an
 // incoming call, the other person hanging up). A placed call rings and is answered at once; a
@@ -9,6 +9,8 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
+if (process.argv[2] !== "line") process.exit(2);
+
 const self = process.env.PHONE_SIP_NUMBER || "+447700900000";
 const forLine = (path) => path.replaceAll("{line}", self.replace(/\D/g, ""));
 const control = forLine(process.env.FAKE_BRIDGE_CONTROL);
@@ -16,8 +18,8 @@ const log = forLine(process.env.FAKE_BRIDGE_LOG);
 const say = (event) => console.log(JSON.stringify(event));
 // a bridge started again goes on after the control lines its last one said
 let said = existsSync(`${control}.said`) ? Number(readFileSync(`${control}.said`, "utf8")) : 0;
-let placed = 0;
 let callId = "";
+let dialing = false;
 // the settings this line's bridge was started with, for the test to check
 writeFileSync(
   `${log}.env.json`,
@@ -39,6 +41,7 @@ setInterval(() => {
       writeFileSync(`${control}.said`, String(said));
       process.exit(event.exit);
     }
+    if (event.event === "ringing" && event.callId === callId) dialing = false;
     say(event);
   }
 }, 10);
@@ -48,17 +51,23 @@ lines.on("line", (line) => {
   const input = JSON.parse(line);
   appendFileSync(log, `${line}\n`);
   if (input.call) {
-    callId = `out-${String(++placed)}`;
+    callId = input.callId;
+    if (process.env.FAKE_BRIDGE_MANUAL_DIAL) {
+      dialing = true;
+      return;
+    }
     say({ event: "ringing", callId });
     say({ event: "answered", callId });
   }
   if (input.answer) {
     callId = input.answer;
+    dialing = false;
     say({ event: "answered", callId });
   }
   if (input.reject)
     say({ event: "ended", callId: input.reject, reason: "turned away", answered: false });
-  if (input.hangup)
+  if (input.hangup && input.callId === callId) {
+    if (dialing) return say({ event: "failed", callId, reason: "cancelled" });
     say({
       event: "ended",
       callId,
@@ -66,5 +75,6 @@ lines.on("line", (line) => {
       answered: true,
       stats: { frameMs: 20, framesPlayed: 0 },
     });
+  }
 });
 lines.on("close", () => process.exit(0));

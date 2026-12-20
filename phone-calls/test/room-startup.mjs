@@ -81,6 +81,28 @@ const mind = {
     },
   },
 };
+// An unavailable Calls service cannot transfer a phone to another worker.
+let transferred = false;
+await assert.rejects(
+  openRoom(
+    {
+      ...mind,
+      calls: {
+        phoneLeg: async () => {
+          throw new Error("Calls unavailable");
+        },
+      },
+      stdlib: {
+        phoneLeg: async () => {
+          transferred = true;
+        },
+      },
+    },
+    options(),
+  ),
+  /Calls unavailable/,
+);
+assert.equal(transferred, false);
 const request = options();
 const room = await openRoom(mind, request);
 assert.equal(legs.length, 2);
@@ -114,3 +136,93 @@ stop.abort();
 pending.resolve({ wsUrl: "unused" });
 await assert.rejects(opening, { name: "AbortError" });
 assert.equal(events.filter((e) => e.type === "call/phone-changed").length, 2);
+
+// A second mind connection replaces a stalled first move on the same phone.
+// Old callbacks, history and errors must all leave the current subscription alone.
+const said = (offset, text) => ({ type: "call/said", offset, payload: { text } });
+for (const blocked of ["subscribe", "read"]) {
+  for (const fail of [false, true]) {
+    const transcript = [];
+    const disposed = [];
+    const gate = defer();
+    const started = defer();
+    const connection = (name) => {
+      const hold = (at) => {
+        if (name === "old" && blocked === at) {
+          started.resolve();
+          return gate.promise;
+        }
+      };
+      const context = {
+        append: async () => [],
+        async subscribe({ target }) {
+          context.emit = target;
+          await hold("subscribe");
+          return { [Symbol.dispose]: () => disposed.push(name) };
+        },
+        async readEvents() {
+          await hold("read");
+          const offset = name === "old" ? 3 : 2;
+          return { events: [said(offset, name)], atHead: true, scannedThroughOffset: offset };
+        },
+      };
+      return { ...mind, cd: () => context };
+    };
+    const initial = connection("initial");
+    const old = connection("old");
+    const live = connection("live");
+    const call = await openRoom(initial, {
+      ...options(),
+      hooks: { said: (_, text) => transcript.push(text) },
+    });
+    initial.cd().emit([said(1, "first")]);
+    const delayed = call.moveTo(old);
+    await started.promise;
+    await call.moveTo(live);
+    if (fail) gate.reject(new Error("retired connection"));
+    else gate.resolve();
+    await delayed;
+    old.cd().emit([said(3, "stale")]);
+    live.cd().emit([said(3, "next")]);
+    assert.deepEqual(transcript, ["first", "live", "next"]);
+    const retired = fail && blocked === "subscribe" ? ["initial"] : ["initial", "old"];
+    assert.deepEqual(disposed, retired);
+    await call.end("done");
+    assert.deepEqual(disposed, [...retired, "live"]);
+  }
+}
+
+// A link can disappear after the announcement but before the first callback.
+// A faster callback may already have advanced the cursor past the announcement.
+for (const heard of [false, true]) {
+  const ends = [];
+  const reads = [];
+  let end;
+  let emit;
+  const connection = () => ({
+    ...mind,
+    cd: () => ({
+      async subscribe({ target }) {
+        emit = target;
+        return { [Symbol.dispose]() {} };
+      },
+      async append({ type, payload }) {
+        if (heard) emit([said(42, "already heard")]);
+        end = { type, offset: 43, payload: { leg: payload.leg, state: "ended", why: "hangup" } };
+        return [{ type, payload, offset: 41 }];
+      },
+      async readEvents(after) {
+        reads.push(after);
+        return { events: [end], atHead: true, scannedThroughOffset: 43 };
+      },
+    }),
+  });
+  const call = await openRoom(connection(), {
+    ...options(),
+    hooks: { ended: (why) => ends.push(why), said() {} },
+  });
+  await call.moveTo(connection());
+  assert.deepEqual(ends, ["hangup"]);
+  assert.deepEqual(reads, [heard ? 42 : 41]);
+  await call.end("done");
+}

@@ -5,7 +5,7 @@
 // log, and show it all to a page that opens there. A phone provider in the cloud is a phone in
 // such a room: it says the phone on the log and streams the line's audio over a socket that the
 // room gives it. This file is that for a line whose bridge runs beside this process
-// (`jeeves-phone serve`), so a call on it is a call like any other the mind has:
+// (`jeeves-phone line`), so a call on it is a call like any other the mind has:
 //
 //   itx.calls.phoneLeg({ callPath, leg, audio })     the room's call processors, and the address
 //                                                      of the socket for this phone's audio
@@ -119,7 +119,14 @@ export async function roomVoice(mind: RoomMind, path: string): Promise<VoiceChoi
 /** What the room says to the line. */
 export type RoomHooks = {
   /** 16 kHz mono PCM16 LE, duration, and the estimated end of playout in Unix milliseconds. */
-  audio(pcm: string, ms: number, playsUntil: number): void;
+  audio(
+    pcm: string,
+    ms: number,
+    playsUntil: number,
+    live?: { liveSource: string; withoutLive?: string },
+  ): void;
+  /** Retire only audio queued for this contributor on the current socket. */
+  retireLive(source: string): void;
   /** Drop what the line has queued: the person spoke over it. */
   clear(): void;
   /** A line of the transcript. `by`: "person" (whoever is on this phone), "voice" (the AI), or the
@@ -309,7 +316,10 @@ export async function openRoom(
     send({
       event: "start",
       stream_id: streamId,
-      start: { media_format: { encoding: "L16", sample_rate: 16000, channels: 1 } },
+      start: {
+        liveSources: true,
+        media_format: { encoding: "L16", sample_rate: 16000, channels: 1 },
+      },
     });
     media.startMs ??= elapsed();
     // The mixer accepts a burst from a single speaker. Drain once in order,
@@ -327,6 +337,16 @@ export async function openRoom(
       type: PHONE_CHANGED,
       payload: { leg, state, direction, number, ...more, at: Date.now() },
     });
+  // Keep source IDs local to one socket. A reconnect may carry the same speaker.
+  const sources = new Map<string, string>();
+  const retireSource = (key: string) => {
+    const id = sources.get(key);
+    if (id && sources.delete(key)) hooks.retireLive(id);
+  };
+  const retireSources = () => {
+    for (const key of sources.keys()) retireSource(key);
+    forgetMarks();
+  };
   const forgetMarks = () => {
     for (const mark of marks) clearTimeout(mark);
     marks.clear();
@@ -338,7 +358,7 @@ export async function openRoom(
     if (over) return;
     over = true;
     discardStartup();
-    forgetMarks();
+    retireSources();
     waiting?.failed(new Error(`the phone left the call (${why})`));
     try {
       socket?.close(1000, "over");
@@ -351,7 +371,12 @@ export async function openRoom(
   };
 
   const fromSocket = (raw: unknown) => {
-    let message: { event?: string; media?: { payload?: string }; mark?: unknown };
+    let message: {
+      event?: string;
+      media?: { payload?: string; liveSource?: string; withoutLive?: string };
+      liveSource?: string;
+      mark?: unknown;
+    };
     try {
       message = JSON.parse(String(raw)) as typeof message;
     } catch {
@@ -365,11 +390,25 @@ export async function openRoom(
       stats.speakerMs += ms;
       // Share the same playout estimate for marks and the quiet time before hanging up.
       playsUntil = Math.max(Date.now(), playsUntil) + ms;
-      hooks.audio(pcm.toString("base64"), ms, playsUntil);
+      const key = message.media.liveSource;
+      let live;
+      if (typeof key === "string" && key.length === 36) {
+        const liveSource = sources.get(key) ?? randomUUID();
+        sources.set(key, liveSource);
+        const keep = message.media.withoutLive;
+        live = {
+          liveSource,
+          withoutLive: keep === undefined ? undefined : swapped(keep).toString("base64"),
+        };
+      }
+      hooks.audio(pcm.toString("base64"), ms, playsUntil, live);
+    } else if (message.event === "retire" && typeof message.liveSource === "string") {
+      retireSource(message.liveSource);
     } else if (message.event === "clear") {
       // what was queued is gone, and the marks behind it with it
       playsUntil = Date.now();
       forgetMarks();
+      sources.clear();
       hooks.clear();
     } else if (message.event === "mark") {
       // the room's own mark comes back when what was sent before it has played
@@ -420,6 +459,7 @@ export async function openRoom(
         opened.onclose = (closed) => {
           if (socket !== opened || over) return;
           socket = null;
+          retireSources();
           stats.socketDrops += 1;
           const closedAt = Date.now();
           // A room that was reset (a deploy) still has the phone and takes a new socket. One that
@@ -489,6 +529,7 @@ export async function openRoom(
   };
 
   // THE ROOM'S LOG, each durable event once, in order, over whichever link the lend has.
+  let generation = 0;
   let lastOffset: number | undefined;
   let held: unknown[] | null = null;
   const deliver = (events: unknown[]) => {
@@ -501,11 +542,12 @@ export async function openRoom(
       take(event);
     }
   };
-  const subscribe = () =>
+  const subscribe = (owner = generation) =>
     link.cd(path).subscribe({
       name: `phone-${leg}-${randomUUID().slice(0, 8)}`,
       consumes: [PHONE_CHANGED, SAID, SESSION_CHANGED, ASK_CHANGED],
       target: (events) => {
+        if (owner !== generation) return;
         if (held) held.push(...events);
         else deliver(events);
       },
@@ -540,7 +582,6 @@ export async function openRoom(
     }
     subscription = undefined;
   };
-  let generation = 0;
   const retire = () => {
     generation++;
     release();
@@ -593,14 +634,17 @@ export async function openRoom(
       await say("ended", { why: "cancelled during setup" });
       signal.throwIfAborted();
     }
+    // A reconnect can precede the first callback. Resume from our announcement
+    // unless a callback has already advanced the room cursor.
+    const offset = Array.isArray(written) ? written[0]?.offset : undefined;
+    if (Number.isSafeInteger(offset)) lastOffset ??= offset;
     if (held) {
-      const offset = Array.isArray(written) ? written[0]?.offset : undefined;
-      if (!Number.isSafeInteger(offset)) {
+      if (lastOffset === undefined) {
         await say("ended", { why: "no phone log cursor" });
         throw new Error("the room returned no phone log cursor");
       }
       setup.pollMs = elapsed();
-      void follow(offset).catch(() => {
+      void follow(lastOffset).catch(() => {
         if (!generation && !over) lost("the room log could not be read", false);
       });
     }
@@ -688,43 +732,51 @@ export async function openRoom(
       if (!over) {
         over = true;
         discardStartup();
-        forgetMarks();
+        retireSources();
         // the room ends the voice with the call, and the voice's last line comes before its end
-        const last = Promise.withResolvers<void>();
-        if (sessions.some((session) => !ended.has(session))) lastWords = () => last.resolve();
-        else last.resolve();
-        await say("ended", { why: why.slice(0, 300) }).catch(() => last.resolve());
+        const last = sessions.some((session) => !ended.has(session))
+          ? Promise.withResolvers<void>()
+          : null;
+        lastWords = last?.resolve ?? null;
+        await say("ended", { why: why.slice(0, 300) }).catch(() => last?.resolve());
         try {
           socket?.close(1000, "the call ended");
         } catch {
           // already closed
         }
         socket = null;
-        await Promise.race([last.promise, pause(LAST_WORDS_MS)]);
+        if (last) await Promise.race([last.promise, pause(LAST_WORDS_MS)]);
       }
       retire();
     },
     async moveTo(next) {
       retire();
       link = next;
-      held = [];
+      const owner = generation;
+      const current = () => !over && owner === generation;
+      const buffered: unknown[] = [];
+      held = buffered;
       try {
-        const moved = await subscribe();
-        if (over) return moved[Symbol.dispose]();
+        const moved = await subscribe(owner);
+        if (!current()) return moved[Symbol.dispose]();
         subscription = moved;
         // what was written while the link was down is in the log, after the last event read
         if (lastOffset === undefined) return;
         let after = lastOffset;
         for (let page = 0; page < MOVE_GAP_PAGES; page++) {
-          const read = await link.cd(path).readEvents(after, 200);
+          const read = await next.cd(path).readEvents(after, 200);
+          if (!current()) return;
           deliver(read.events);
           if (read.atHead) return;
           after = read.scannedThroughOffset;
         }
+      } catch (error) {
+        if (current()) throw error;
       } finally {
-        const waited = held;
-        held = null;
-        deliver(waited);
+        if (current()) {
+          held = null;
+          deliver(buffered);
+        }
       }
     },
   };

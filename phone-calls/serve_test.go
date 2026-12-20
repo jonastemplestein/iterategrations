@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -30,13 +31,14 @@ var nextPort atomic.Int32
 func init() { nextPort.Store(25060) }
 
 type harness struct {
-	t      *testing.T
-	ctx    context.Context
-	server *server
-	events chan map[string]any
-	mu     sync.Mutex
-	mic    []int16 // every mic frame, 16 kHz
-	peer   *diago.Diago
+	t        *testing.T
+	ctx      context.Context
+	server   *server
+	events   chan map[string]any
+	mu       sync.Mutex
+	micCalls []string
+	mic      []int16 // every mic frame, 16 kHz
+	peer     *diago.Diago
 	// where the server listens, and the peer
 	serverAddr, peerAddr string
 }
@@ -61,6 +63,8 @@ func newHarness(t *testing.T, onCall func(d *diago.DialogServerSession)) *harnes
 		if event["event"] == "mic" {
 			pcm, _ := base64.StdEncoding.DecodeString(event["pcm"].(string))
 			h.mu.Lock()
+			id, _ := event["callId"].(string)
+			h.micCalls = append(h.micCalls, id)
 			for i := 0; i+1 < len(pcm); i += 2 {
 				h.mic = append(h.mic, int16(binary.LittleEndian.Uint16(pcm[i:])))
 			}
@@ -104,9 +108,14 @@ func (h *harness) expect(kind string) map[string]any {
 	return nil
 }
 
-func (h *harness) micHeard() []int16 {
+func (h *harness) micHeard(callID string) []int16 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	for _, id := range h.micCalls {
+		if id == "" || id != callID {
+			h.t.Fatal("missing or incorrect mic call ID")
+		}
+	}
 	return append([]int16(nil), h.mic...)
 }
 
@@ -175,7 +184,7 @@ func listen(med *diago.DialogMedia) func() []int16 {
 }
 
 // say is the parent sending the voice's answer: one second of a tone at 16 kHz, in 60 ms lines.
-func say(s *server, hz float64) {
+func say(s *server, callID string, hz float64) {
 	samples := tone(hz, voiceRate, voiceRate, 12000)
 	for at := 0; at < len(samples); at += 960 {
 		chunk := samples[at:min(at+960, len(samples))]
@@ -183,7 +192,7 @@ func say(s *server, hz float64) {
 		for i, v := range chunk {
 			binary.LittleEndian.PutUint16(pcm[2*i:], uint16(v))
 		}
-		s.handle(serveInput{PCM: base64.StdEncoding.EncodeToString(pcm), Last: at+960 >= len(samples)})
+		s.handle(serveInput{CallID: callID, PCM: base64.StdEncoding.EncodeToString(pcm), Last: at+960 >= len(samples)})
 	}
 }
 
@@ -225,10 +234,10 @@ func TestIncomingCallCarriesAudioBothWays(t *testing.T) {
 	heard := listen(call.med)
 	talking, stop := context.WithCancel(h.ctx)
 	go talk(talking, call.med, 1000)
-	say(h.server, 440)
+	say(h.server, callID, 440)
 	time.Sleep(1500 * time.Millisecond)
 	stop()
-	loud(t, "the bridge heard the person", h.micHeard()[1600:], 1000, voiceRate)
+	loud(t, "the bridge heard the person", h.micHeard(callID)[1600:], 1000, voiceRate)
 	loud(t, "the person heard the voice", trimSilence(heard()), 440, lineRate)
 	if err := call.d.Hangup(h.ctx); err != nil {
 		t.Fatal(err)
@@ -310,6 +319,66 @@ func TestAnsweredCallWithNoAudioIsEnded(t *testing.T) {
 	}
 }
 
+func TestSendLoopTickAfterEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lc := &liveCall{voice: newVoiceQueue(), done: make(chan struct{})}
+		lc.voice.push(make([]byte, 2*startPlayingAfterSamples), "desk", nil, false)
+		var out bytes.Buffer
+		med := new(diago.DialogMedia)
+		med.SetAudioWriter(&out)
+		writer, err := med.AudioWriterDTMF()
+		if err != nil {
+			t.Fatal(err)
+		}
+		go new(server).sendLoop(lc, writer)
+		tick := func() {
+			time.Sleep(frameMs * time.Millisecond)
+			synctest.Wait()
+		}
+		tick()
+		if out.Len() != lineFrameSamples {
+			t.Fatalf("first frame: %d bytes", out.Len())
+		}
+		// finish sets ended before closing done. Hold the close to force the
+		// ticker branch that can also win when both channels are ready.
+		lc.ended.Store(true)
+		tick()
+		close(lc.done)
+		synctest.Wait()
+		if out.Len() != lineFrameSamples {
+			t.Fatalf("wrote %d extra bytes after end", out.Len()-lineFrameSamples)
+		}
+	})
+}
+
+func TestOutboundIDIsARecordingBasename(t *testing.T) {
+	// A busy line would report any dial that reached place.
+	s := server{active: &liveCall{}, emit: func(map[string]any) { t.Fatal("invalid dial accepted") }}
+	s.handle(serveInput{CallID: "subdir/call", Call: "+447700900001"})
+}
+
+func TestControlOwnership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := zerolog.Nop()
+		lc := &liveCall{id: "b", voice: newVoiceQueue(), dtmf: make(chan rune, 4), done: make(chan struct{})}
+		s := server{log: &log, active: lc, emit: func(map[string]any) {}}
+		for _, id := range []string{"a", ""} {
+			s.handle(serveInput{CallID: id, DTMF: "1"})
+			s.handle(serveInput{CallID: id, Hangup: true})
+			synctest.Wait()
+			if len(lc.dtmf) != 0 || lc.ended.Load() {
+				t.Fatalf("control for %q reached b", id)
+			}
+		}
+		s.handle(serveInput{CallID: "b", DTMF: "1"})
+		s.handle(serveInput{CallID: "b", Hangup: true})
+		synctest.Wait()
+		if len(lc.dtmf) != 1 || !lc.ended.Load() {
+			t.Fatal("the current call lost its controls")
+		}
+	})
+}
+
 func TestPlacedCallRingsIsAnsweredAndHungUp(t *testing.T) {
 	gotCall := make(chan *diago.DialogServerSession, 1)
 	h := newHarness(t, func(d *diago.DialogServerSession) {
@@ -323,8 +392,11 @@ func TestPlacedCallRingsIsAnsweredAndHungUp(t *testing.T) {
 		go talk(d.Context(), med, 1000)
 		<-d.Context().Done()
 	})
-	h.server.handle(serveInput{Call: "+447700900001", Ring: 10})
+	h.server.handle(serveInput{CallID: "out", Call: "+447700900001", Ring: 10})
 	ringing := h.expect("ringing")
+	if ringing["callId"] != "out" {
+		t.Fatalf("ringing %v", ringing)
+	}
 	d := <-gotCall
 	if d.ToUser() != "+447700900001" || d.FromUser() != "+447700900000" {
 		t.Fatalf("the call went to %q from %q", d.ToUser(), d.FromUser())
@@ -333,13 +405,13 @@ func TestPlacedCallRingsIsAnsweredAndHungUp(t *testing.T) {
 		t.Fatalf("answered %v", up)
 	}
 	time.Sleep(1200 * time.Millisecond)
-	loud(t, "the bridge heard the person", h.micHeard()[1600:], 1000, voiceRate)
+	loud(t, "the bridge heard the person", h.micHeard(ringing["callId"].(string))[1600:], 1000, voiceRate)
 	// busy: a second call is refused while this one is up
-	h.server.handle(serveInput{Call: "+447700900002"})
-	if failed := h.expect("failed"); failed["reason"] != "a call is already in progress" {
+	h.server.handle(serveInput{CallID: "other", Call: "+447700900002"})
+	if failed := h.expect("failed"); failed["callId"] != "other" || failed["reason"] != "a call is already in progress" {
 		t.Fatalf("failed %v", failed)
 	}
-	h.server.handle(serveInput{Hangup: true})
+	h.server.handle(serveInput{CallID: "out", Hangup: true})
 	ended := h.expect("ended")
 	if ended["reason"] != "hung up" || ended["answered"] != true {
 		t.Fatalf("ended %v", ended)
@@ -351,19 +423,31 @@ func TestPlacedCallRingsIsAnsweredAndHungUp(t *testing.T) {
 	}
 }
 
+func TestCancelBeforeRinging(t *testing.T) {
+	h := newHarness(t, func(d *diago.DialogServerSession) {
+		<-d.Context().Done()
+	})
+	h.server.handle(serveInput{Call: "+447700900001"})
+	h.server.handle(serveInput{CallID: "pending", Call: "+447700900001"})
+	h.server.handle(serveInput{CallID: "pending", Hangup: true})
+	if event := h.expect("failed"); event["callId"] != "pending" || event["reason"] != "cancelled" {
+		t.Fatalf("cancelled before ringing: %v", event)
+	}
+}
+
 func TestPlacedCallNobodyAnswers(t *testing.T) {
 	h := newHarness(t, func(d *diago.DialogServerSession) {
 		_ = d.Ringing()
 		<-d.Context().Done()
 	})
-	h.server.handle(serveInput{Call: "+447700900001", Ring: 1})
+	h.server.handle(serveInput{CallID: "out", Call: "+447700900001", Ring: 1})
 	h.expect("ringing")
 	if ended := h.expect("ended"); ended["reason"] != "no answer" || ended["answered"] != false {
 		t.Fatalf("ended %v", ended)
 	}
 	// and the line is free again
 	time.Sleep(200 * time.Millisecond)
-	h.server.handle(serveInput{Call: "+447700900001", Ring: 1})
+	h.server.handle(serveInput{CallID: "next", Call: "+447700900001", Ring: 1})
 	h.expect("ringing")
 	h.expect("ended")
 }
@@ -372,8 +456,8 @@ func TestPlacedCallRefused(t *testing.T) {
 	h := newHarness(t, func(d *diago.DialogServerSession) {
 		_ = d.Respond(sip.StatusBusyHere, "Busy Here", nil)
 	})
-	h.server.handle(serveInput{Call: "+447700900001", Ring: 5})
-	if failed := h.expect("failed"); failed["reason"] != "busy" {
+	h.server.handle(serveInput{CallID: "out", Call: "+447700900001", Ring: 5})
+	if failed := h.expect("failed"); failed["callId"] != "out" || failed["reason"] != "busy" {
 		t.Fatalf("failed %v", failed)
 	}
 }
@@ -484,7 +568,7 @@ func TestSendDTMF(t *testing.T) {
 		}, 2*time.Second)
 	}()
 
-	h.server.handle(serveInput{DTMF: "5*"})
+	h.server.handle(serveInput{CallID: callID, DTMF: "5*"})
 	sent := h.expect("dtmf-sent")
 	if sent["callId"] != callID || sent["digits"] != "5*" {
 		t.Fatalf("dtmf-sent %v", sent)
@@ -517,7 +601,7 @@ func (f lineSink) Write(p []byte) (int, error) { return f(p) }
 
 func TestEndWhileRecorderBusy(t *testing.T) {
 	call := &liveCall{voice: newVoiceQueue(), done: make(chan struct{})}
-	call.voice.push(make([]byte, 2*startPlayingAfterSamples), false)
+	call.voice.push(make([]byte, 2*startPlayingAfterSamples), "desk", nil, false)
 	rec := newRecorder()
 	call.rec.Store(rec)
 	var late, sent int
@@ -585,8 +669,8 @@ func TestRecordingCountsDeliveredAudio(t *testing.T) {
 // those updates would mistake a short complete chunk for one still gathering.
 func TestRoomChunkPublication(t *testing.T) {
 	q := newVoiceQueue()
-	s := server{active: &liveCall{voice: q}}
-	cmd := serveInput{PCM: "AQA=", Last: true}
+	s := server{active: &liveCall{id: "line", voice: q}}
+	cmd := serveInput{CallID: "line", PCM: "AQA=", Last: true}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

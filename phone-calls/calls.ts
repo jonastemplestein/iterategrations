@@ -14,10 +14,10 @@
 // person's words go up as microphone frames and the voice's answer comes back as speaker frames. The voice is on the line BEFORE the phone rings or the call
 // is picked up.
 //
-// The line is `jeeves-phone serve` (serve.go: the number registered as a SIP phone with Andrews &
-// Arnold), one process kept running, with the calls' audio on its stdin and stdout: the WhatsApp
-// bridge's protocol, 16 kHz mono PCM16 both ways. SEVERAL NUMBERS (PHONE_SIP_NUMBERS) are several
-// lines, one `jeeves-phone serve` each, on SIP ports of their own: a call is placed from the default
+// The line is `jeeves-phone line` (serve.go: the number registered as a SIP phone with Andrews &
+// Arnold). Each command on stdin names its call. Audio on stdin and stdout is 16 kHz
+// mono PCM16. SEVERAL NUMBERS (PHONE_SIP_NUMBERS) are several
+// lines, one `jeeves-phone line` each, on SIP ports of their own: a call is placed from the default
 // line (the first) unless `call({ from })` names another, and is picked up on whichever line it
 // rings. Still one call at a time, across all of them.
 //
@@ -27,8 +27,8 @@
 // itself marks untrusted (a free internet call, its number with a "?") never counts as anyone.
 //
 // The mind can leave a note for a caller's next call in its kv, at
-// `phone-calls/answer/<the caller's digits>`, or WhatsApp's `whatsapp-calls/answer/<digits>`: JSON
-// `{ opening?, brief?, until? }`, as on WhatsApp.
+// `phone-calls/answer/<the caller's digits>`: JSON `{ opening?, brief?, until? }`. Only that key is
+// read: a note or greeting saved for WhatsApp never reaches a phone call.
 //
 // One call at a time, across this lend and WhatsApp's: a call is not placed or picked up while
 // `itx.whatsappCalls.status()` says one is in progress there, and this lend's own call is kept in
@@ -40,17 +40,26 @@
 // Each call's facts land on /integrations/phone-calls: `phone-calls/call-placed` or
 // `call-received`, `call-answered` (with the caller's agent path) and `call-ended` (with what was
 // said), the WhatsApp lend's payloads.
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { randomUUID } from "node:crypto";
+import {
+  bridgeConnected,
+  callControls,
+  phoneAvailability,
+  phoneGreetings,
+  hangUp,
+  phoneLines,
+  takeNote,
+  tell,
+  type BridgeEvent,
+  type Line,
+  type PhoneCall,
+} from "./bridge.ts";
 import { connectVoiceDevice, type VoiceCall, type VoiceDevice } from "@iterate-com/voice/call";
 
 export const description =
-  "Phone calls both ways on the agents' own number, lent from a computer. call({ to, opening, brief, reportTo }) rings the person's phone and connects them to a voice agent that says `opening` and knows `brief`; a call from a known number to the agents' number is answered the same way; hangup(), status(), lines(). Call __describe() first.";
+  "Phone calls both ways on the agents' own number, lent from a computer. call({ to, opening, brief, reportTo }) rings the person's phone and connects them to a voice agent that says `opening` and knows `brief`; a call from a known number to the agents' number is answered the same way; hangup(callId), status(), lines(). Call __describe() first.";
 
 const LOG_PATH = "/integrations/phone-calls";
-const BRIDGE = process.env.PHONE_CALLS_BIN || join(import.meta.dirname, "jeeves-phone");
 /** How long the phone rings before the call is given up. */
 const RING_SECONDS = 45;
 /** How long a call lets its agent's model stay quiet before it asks the agent to get ready again:
@@ -75,24 +84,11 @@ const ALLOWED = new Set(
 /** For a test only: the exact caller (the bridge's `from`, e.g. "?phonetest") of a test call that
  *  is picked up although it is nobody. Its call is recorded with `test: true` and reports to no one. */
 const TEST_FROM = process.env.PHONE_CALLS_TEST_FROM || "";
-/** What the voice says when it picks up, by the caller's digits: the WhatsApp lend's setting
- *  unless the phone has its own. */
-const ANSWER_WITH: Record<string, string> = (() => {
-  try {
-    const parsed: unknown = JSON.parse(
-      process.env.PHONE_CALLS_ANSWER_WITH || process.env.WHATSAPP_CALLS_ANSWER_WITH || "{}",
-    );
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
-  } catch {
-    console.error("phone-calls: PHONE_CALLS_ANSWER_WITH is not JSON; answering with Hello");
-    return {};
-  }
-})();
+/** What the voice says when it picks up (PHONE_CALLS_ANSWER_WITH, bridge.ts). */
+const greeting = phoneGreetings();
 /** Said after the opening of a call to anyone this lend does not answer (someone outside the
  *  household) when the line records its calls: "Please note that this call is recorded." Unset, nothing. */
 const RECORDING_NOTICE = (process.env.PHONE_CALLS_RECORDING_NOTICE || "").trim();
-/** Where this lend's call in progress is kept, for the other call lends. */
-const BUSY_KEY = "calls/busy";
 
 /** The mind, as `iterate provide` hands it over: the parts this file uses. */
 type Mind = Parameters<typeof connectVoiceDevice>[0] & {
@@ -144,12 +140,7 @@ type AgentContext = {
 /** `streamPath`: the caller's agent, `/agents/voice/phone-<digits>`, which keeps the call. */
 type Placed = { callId: string; ringing: true; streamPath: string };
 
-type ActiveCall = {
-  /** "out": the mind rang the person. "in": the person rang the number. */
-  direction: "out" | "in";
-  /** The mind's line the call is on: its audio and control go to that line's bridge only. */
-  line: Line;
-  callId: string;
+type ActiveCall = PhoneCall & {
   /** The other person's number, digits with country code ("" for a test caller). */
   number: string;
   /** The other person as recorded: "+44…", or a test caller as the line gave it. */
@@ -171,7 +162,6 @@ type ActiveCall = {
   voice: VoiceCall | null;
   said: string[];
   metrics: CallMetrics;
-  over: boolean;
   placed: PromiseWithResolvers<Placed> | null;
   noted: Promise<void> | null;
   /** THE GOODBYE BACKSTOP's state: whether the latest thing each side said was a goodbye, when the
@@ -189,23 +179,6 @@ type ActiveCall = {
   voiceByeAt: number;
   personSpokeAt: number;
   limitWatch: ReturnType<typeof setInterval> | null;
-};
-
-/** A line of `jeeves-phone serve`'s stdout (serve.go). */
-type BridgeEvent = {
-  event?: string;
-  callId?: string;
-  pcm?: string;
-  reason?: string;
-  answered?: boolean;
-  stats?: Record<string, number>;
-  number?: string;
-  from?: string;
-  untrusted?: boolean;
-  /** `ready`: the line's own number (PHONE_SIP_NUMBER) */
-  self?: string;
-  video?: boolean;
-  group?: boolean;
 };
 
 let itx: Mind | undefined;
@@ -241,87 +214,10 @@ function provisionAnswered(mind: Mind): void {
 }
 /** serve.go's reason for ending a call that is up and carries nothing from the line. */
 const NO_AUDIO = "answered, but no audio flowed";
-/** How long a call waits for the line to be registered before it is given up. */
-const BRIDGE_READY_TIMEOUT_MS = 20_000;
 
-/** One of the mind's numbers, served by a `jeeves-phone serve` of its own. */
-type Line = {
-  /** "+44…"; "" until a single line's bridge says it, when PHONE_SIP_NUMBER is unset. */
-  number: string;
-  /** The number's digits with country code: the key in `lines`. */
-  digits: string;
-  /** Its bridge's own settings, over the rest of the environment: none for a single line set up
-   *  the old way (PHONE_SIP_NUMBER), which runs on the environment as it is. */
-  env: Record<string, string>;
-  /** Why the line is not started (no password file), or null. */
-  missing: string | null;
-  child: ChildProcessWithoutNullStreams | null;
-  /** The number is registered: calls can be placed and come in. */
-  ready: boolean;
-  waiters: (() => void)[];
-};
-
-/** The lend's lines by digits, the default (the first number) first. PHONE_SIP_NUMBERS: several,
- *  comma-separated, each with its password in PHONE_SIP_PASSWORD_DIR/<digits> and on SIP port
- *  PHONE_SIP_PORT (5062) plus its place in the list. Unset: the one line of PHONE_SIP_NUMBER. */
-const lines = new Map<string, Line>();
-{
-  const several = (process.env.PHONE_SIP_NUMBERS || "")
-    .split(",")
-    .map((number) => number.replace(/\D/g, ""))
-    .filter(Boolean);
-  const dir = process.env.PHONE_SIP_PASSWORD_DIR;
-  const basePort = Number(process.env.PHONE_SIP_PORT || 5062);
-  if (several.length === 0) {
-    const digits = (process.env.PHONE_SIP_NUMBER || "").replace(/\D/g, "");
-    lines.set(digits, {
-      number: digits ? `+${digits}` : "",
-      digits,
-      env: {},
-      missing: null,
-      child: null,
-      ready: false,
-      waiters: [],
-    });
-  }
-  for (const [index, digits] of [...new Set(several)].entries()) {
-    const file = dir
-      ? join(dir, digits)
-      : several.length === 1
-        ? process.env.PHONE_SIP_PASSWORD_FILE
-        : undefined;
-    lines.set(digits, {
-      number: `+${digits}`,
-      digits,
-      env: {
-        PHONE_SIP_NUMBER: `+${digits}`,
-        ...(file && { PHONE_SIP_PASSWORD_FILE: file }),
-        PHONE_SIP_PORT: String(basePort + index),
-      },
-      missing: !file
-        ? "it has no password file (PHONE_SIP_PASSWORD_DIR is not set)"
-        : existsSync(file)
-          ? null
-          : `it has no password file (${file})`,
-      child: null,
-      ready: false,
-      waiters: [],
-    });
-  }
-}
-const defaultLine = (): Line => lines.values().next().value!;
-/** The line's number in what the lend logs and says: only when it has more than one. */
-const named = (line: Line) => (lines.size > 1 ? ` ${line.number}` : "");
-let bridgesStarted = false;
-
-/** The lend's line for a number in any usual spelling ("+44 7700 900001", "07700 900001",
- *  "0044…"), or undefined. A national number is taken as a UK one. */
-function lineFor(spelled: string): Line | undefined {
-  let digits = spelled.replace(/\D/g, "");
-  if (digits.startsWith("00")) digits = digits.slice(2);
-  else if (digits.startsWith("0")) digits = `44${digits.slice(1)}`;
-  return [...lines.values()].find((line) => line.digits === digits);
-}
+const { lines, lineFor, named, startLines } = phoneLines(onBridgeEvent, (line, reason) => {
+  if (active?.line === line) void finished(active, reason, active.answeredAt !== null);
+});
 
 /** The voice ended the call itself (its agent hung up, or nobody spoke for a minute): the phone
  *  call ends too. Any other end is the voice's connection failing, and the call gets a new one. */
@@ -343,82 +239,11 @@ const record = (type: string, payload: Record<string, unknown>) =>
       console.error(`phone-calls: could not record ${type}: ${String(error)}`),
     );
 
-/** Say a line of serve.go's stdin to the bridge of `line`. */
-const tell = (line: Line, said: Record<string, unknown>) => {
-  if (line.child?.stdin.writable) line.child.stdin.write(`${JSON.stringify(said)}\n`);
-};
-
-function bridgeConnected(line: Line): Promise<void> {
-  if (line.ready) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const connected = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      line.waiters = line.waiters.filter((waiter) => waiter !== connected);
-      reject(new Error(`The phone line${named(line)} is not registered: try again in a minute.`));
-    }, BRIDGE_READY_TIMEOUT_MS);
-    line.waiters.push(connected);
-  });
-}
-
-/** Whether a call is in progress on another call lend: WhatsApp's own status, or another lend's
- *  `calls/busy`. A lend that does not answer within two seconds counts as free. */
-async function busyElsewhere(mind: Mind): Promise<string | null> {
-  const whatsapp = (mind as unknown as { whatsappCalls?: { status(): Promise<unknown> } })
-    .whatsappCalls;
-  const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2_000));
-  const status = await Promise.race([
-    Promise.resolve()
-      .then(() => whatsapp?.status())
-      .catch(() => null),
-    timeout,
-  ]);
-  if (status && typeof status === "object")
-    return `a WhatsApp call is in progress (with ${String((status as { with?: unknown }).with)})`;
-  try {
-    const stored = await mind.kv.get(BUSY_KEY);
-    const busy = stored
-      ? (JSON.parse(stored) as { lend?: string; with?: string; until?: string })
-      : null;
-    if (busy && busy.lend !== "phoneCalls" && busy.until && Date.parse(busy.until) > Date.now())
-      return `a call is in progress on ${String(busy.lend)} (with ${String(busy.with)})`;
-  } catch {
-    // an unreadable flag blocks nothing
-  }
-  return null;
-}
-
-/** Keep this lend's call in kv `calls/busy` while it lasts (an hour at most, if this process dies). */
-function markBusy(mind: Mind, current: ActiveCall): void {
-  void mind.kv
-    .put(
-      BUSY_KEY,
-      JSON.stringify({
-        lend: "phoneCalls",
-        with: current.who,
-        line: current.line.number,
-        direction: current.direction,
-        since: new Date(current.startedAt).toISOString(),
-        until: new Date(current.startedAt + 3_600_000).toISOString(),
-      }),
-    )
-    .catch(() => undefined);
-}
-
-function clearBusy(mind: Mind): void {
-  void mind.kv
-    .get(BUSY_KEY)
-    .then((stored) => {
-      if (stored && (JSON.parse(stored) as { lend?: string }).lend === "phoneCalls")
-        return mind.kv.delete(BUSY_KEY);
-    })
-    .catch(() => undefined);
-}
+const { busyElsewhere, markBusy, clearBusy } = phoneAvailability("phoneCalls");
 
 const newCall = (
   direction: "out" | "in",
+  callId: string,
   line: Line,
   number: string,
   who: string,
@@ -426,7 +251,7 @@ const newCall = (
 ): ActiveCall => ({
   direction,
   line,
-  callId: "",
+  callId,
   number,
   who,
   test,
@@ -467,27 +292,6 @@ const newCall = (
   endedAfterGoodbyes: false,
 });
 
-/** The mind's note for this caller's next call: the phone's own key, else WhatsApp's. */
-async function takeNote(mind: Mind, current: ActiveCall): Promise<void> {
-  if (!current.number) return;
-  for (const key of [
-    `phone-calls/answer/${current.number}`,
-    `whatsapp-calls/answer/${current.number}`,
-  ]) {
-    try {
-      const stored = await mind.kv.get(key);
-      if (!stored) continue;
-      const note = JSON.parse(stored) as { opening?: unknown; brief?: unknown; until?: unknown };
-      if (typeof note.until === "string" && Date.parse(note.until) < Date.now()) continue;
-      if (typeof note.opening === "string" && note.opening.trim()) current.opening = note.opening;
-      if (typeof note.brief === "string" && note.brief.trim()) current.brief = note.brief;
-      return;
-    } catch (error) {
-      console.error(`phone-calls: the note ${key} was not read: ${String(error)}`);
-    }
-  }
-}
-
 /** A goodbye, in what either side says. */
 const GOODBYE =
   /\b(good-?bye|bye(-bye)?|cheerio|ta-ra|see (you|ya)|(speak|talk) (to you )?(soon|later)|good ?night)\b/i;
@@ -523,13 +327,13 @@ function watchLimits(current: ActiveCall): void {
         `phone-calls: nobody spoke for ${String(Math.round(quiet / 1000))} s with ${current.who}; hanging up`,
       );
       stop();
-      tell(current.line, { hangup: true });
+      hangUp(current);
     } else if (current.answeredAt !== null && now - current.answeredAt >= limit) {
       console.error(
         `phone-calls: the call with ${current.who} reached ${String(Math.round(limit / 1000))} s; hanging up`,
       );
       stop();
-      tell(current.line, { hangup: true });
+      hangUp(current);
     }
   }, 1000);
 }
@@ -560,7 +364,7 @@ function armGoodbye(current: ActiveCall): void {
     if (Date.now() - current.personHeardAt < grace) return armGoodbye(current);
     console.error(`phone-calls: both sides said goodbye to ${current.who}; hanging up`);
     current.endedAfterGoodbyes = true;
-    tell(current.line, { hangup: true });
+    hangUp(current);
   }, wait);
 }
 
@@ -591,12 +395,13 @@ function carryOver(mind: Mind): void {
     });
     gadgets.set(client, moved);
     moved.catch((error: unknown) => {
-      if (gadgets.get(client) === moved) gadgets.delete(client);
-      if (active && !active.over && active.voice && clientFor(active) === client) {
+      if (gadgets.get(client) !== moved) return;
+      gadgets.delete(client);
+      if (current && current === active && current.voice && clientFor(current) === client) {
         console.error(
           `phone-calls: the call could not be carried over (${String(error)}); hanging up`,
         );
-        tell(active.line, { hangup: true });
+        hangUp(current);
       }
     });
   }
@@ -635,17 +440,22 @@ async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): 
       if (current.voice !== mine) return;
       // nobody is listening until the call is answered: what the voice says before is dropped
       if (current.answeredAt === null) return;
+      const { callId } = current;
       if (frame.clearSpeakerBufferBeforeFrame) {
-        tell(current.line, { clear: true });
+        tell(current.line, { callId, clear: true });
         current.voicePlaysUntil = Date.now();
       }
       if (frame.pcm) {
-        tell(current.line, { pcm: frame.pcm, ...(frame.lastFrameOfAnswer && { last: true }) });
+        tell(current.line, {
+          callId,
+          pcm: frame.pcm,
+          ...(frame.lastFrameOfAnswer && { last: true }),
+        });
         // PCM16 at 16 kHz is 32 bytes a millisecond; base64 carries 3 bytes in every 4 characters
         const ms = (frame.pcm.replace(/=+$/, "").length * 3) / 4 / 32;
         current.voicePlaysUntil = Math.max(Date.now(), current.voicePlaysUntil) + ms;
         if (current.byeTimer) armGoodbye(current);
-      } else if (frame.lastFrameOfAnswer) tell(current.line, { last: true });
+      } else if (frame.lastFrameOfAnswer) tell(current.line, { callId, last: true });
     },
     onFact: (fact) => {
       if (fact.type === "events.iterate.com/voice-agent/conversation-accepted") accepted.resolve();
@@ -682,14 +492,14 @@ async function connectVoice(mind: Mind, current: ActiveCall, resumed: boolean): 
         current.answeredAt === null ||
         reconnects >= MAX_VOICE_RECONNECTS
       ) {
-        tell(current.line, { hangup: true });
+        hangUp(current);
         return;
       }
       console.error(`phone-calls: the voice ended (${reason}); reconnecting it`);
       // the newest link: the one this voice started on may have been replaced since
       connectVoice(itx ?? mind, current, true).catch((error: unknown) => {
         console.error(`phone-calls: the voice could not be reconnected: ${String(error)}`);
-        tell(current.line, { hangup: true });
+        hangUp(current);
       });
     },
   });
@@ -740,7 +550,7 @@ function briefFor(current: ActiveCall, resumed: boolean): string {
       : current.direction === "out"
         ? `[call brief, for the call that starts now] You are on a phone call (a real telephone line, not WhatsApp) to +${current.number}, which you placed yourself${current.reportTo ? ` from your conversation at ${current.reportTo}` : ""}: to the person you are the same assistant they know, not someone calling on its behalf.`
         : `[call brief, for the call that starts now] +${current.number} rang your phone number (a real telephone line, not WhatsApp) and you picked up: to the person you are the same assistant they know. You do not know yet why they are calling.`,
-    lines.size > 1 ? `The call is on your number ${current.line.number}.` : "",
+    lines.length > 1 ? `The call is on your number ${current.line.number}.` : "",
     UNVERIFIED,
     current.brief ?? "",
     resumed
@@ -760,7 +570,7 @@ async function finished(current: ActiveCall, reason: string, answered: boolean):
   if (current.limitWatch) clearInterval(current.limitWatch);
   current.limitWatch = null;
   if (active === current) active = null;
-  if (itx) clearBusy(itx);
+  if (itx) clearBusy(itx, current);
   current.placed?.reject(new Error(`The call could not be placed (${reason}).`));
   const seconds = current.answeredAt ? Math.round((Date.now() - current.answeredAt) / 1000) : 0;
   if (current.voice) {
@@ -862,10 +672,10 @@ async function call(input: CallInput): Promise<Placed> {
     throw new Error(
       `call({ to }) needs a phone number with its country code, got ${JSON.stringify(input?.to)}`,
     );
-  const line = input.from ? lineFor(String(input.from)) : defaultLine();
+  const line = lineFor(input.from ? String(input.from) : undefined);
   if (!line)
     throw new Error(
-      `call({ from }) must be one of this lend's numbers (${[...lines.values()].map((l) => l.number).join(", ")}), got ${JSON.stringify(input.from)}`,
+      `call({ from }) must be one of this lend's numbers (${lines.map((l) => l.number).join(", ")}), got ${JSON.stringify(input.from)}`,
     );
   if (line.missing)
     throw new Error(`The phone line${named(line)} is not registered: ${line.missing}.`);
@@ -880,7 +690,7 @@ async function call(input: CallInput): Promise<Placed> {
   if (meanwhile)
     throw new Error(`A call is already in progress (with ${meanwhile.who}): one call at a time.`);
 
-  const current = newCall("out", line, digits, `+${digits}`);
+  const current = newCall("out", randomUUID(), line, digits, `+${digits}`);
   current.opening = input.opening;
   current.brief = input.brief;
   // the lend says it, so the model cannot forget it
@@ -912,8 +722,10 @@ async function call(input: CallInput): Promise<Placed> {
     await finished(current, "the phone line is not registered", false);
     throw error;
   }
+  if (current.over) throw new Error("The call ended before dialing.");
   current.placed = Promise.withResolvers<Placed>();
-  tell(line, { call: `+${digits}`, ring: RING_SECONDS });
+  current.submitted = true;
+  tell(line, { call: `+${digits}`, callId: current.callId, ring: RING_SECONDS });
   return await current.placed.promise;
 }
 
@@ -922,7 +734,8 @@ async function call(input: CallInput): Promise<Placed> {
  *  number's own fallback. */
 async function incoming(line: Line, event: BridgeEvent): Promise<void> {
   const mind = itx;
-  const callId = event.callId ?? "";
+  const callId = event.callId;
+  if (typeof callId !== "string" || !callId) return;
   const digits = event.number ?? "";
   const test = Boolean(TEST_FROM) && event.from === TEST_FROM;
   const who = digits ? `+${digits}` : (event.from ?? "unknown");
@@ -943,18 +756,17 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
     return turnAway("the line does not vouch for the caller's number");
   if (!test && !ALLOWED.has(digits)) return turnAway("not a number this lend answers");
   if (active) return turnAway(`another call is in progress (with ${active.who})`);
-  const current = newCall("in", line, test ? "" : digits, who, test);
-  current.callId = callId;
+  const current = newCall("in", callId, line, test ? "" : digits, who, test);
   current.ringingAt = Date.now();
   active = current; // before any await: a second call is turned away
   const elsewhere = await busyElsewhere(mind);
+  if (current.over) return;
   if (elsewhere) {
     active = null;
     return turnAway(elsewhere);
   }
   markBusy(mind, current);
-  current.opening =
-    (test ? ANSWER_WITH.test : ANSWER_WITH[digits]) ?? ANSWER_WITH.default ?? "Hello.";
+  current.opening = greeting(digits, test);
   current.noted = takeNote(mind, current);
   void record("call-received", {
     callId,
@@ -966,6 +778,7 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
   try {
     await connectVoice(mind, current, false);
   } catch (error) {
+    if (current.over) return;
     tell(line, { reject: callId });
     await finished(
       current,
@@ -974,10 +787,12 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
     );
     return;
   }
+  if (current.over) return;
+  current.submitted = true;
   tell(line, { answer: callId });
   setTimeout(() => {
     if (current.over || current.answeredAt !== null) return;
-    tell(line, { hangup: true });
+    hangUp(current);
     void finished(current, "picked up, but the call never came up", false);
   }, PICK_UP_TIMEOUT_MS);
 }
@@ -985,31 +800,13 @@ async function incoming(line: Line, event: BridgeEvent): Promise<void> {
 /** A line of `line`'s bridge. Only the bridge of the line that holds the call speaks for it. */
 function onBridgeEvent(line: Line, event: BridgeEvent): void {
   const current = active?.line === line ? active : null;
-  if (event.event === "mic") {
-    if (!event.pcm || !current) return;
-    current.voice?.sendMicFrame(event.pcm);
-    if (soundLevel(event.pcm) > PERSON_SOUND_LEVEL)
-      current.spokeAt = current.personHeardAt = Date.now();
-    return;
-  }
-  if (event.event === "ready") {
-    line.ready = true;
-    // a single line set up without PHONE_SIP_NUMBER learns its number here
-    if (event.self && !line.number) {
-      line.number = event.self;
-      line.digits = event.self.replace(/\D/g, "");
-    }
-    console.error(`phone-calls: the number${named(line)} is registered`);
-    for (const connected of line.waiters.splice(0)) connected();
-    return;
-  }
   if (event.event === "incoming") {
     void incoming(line, event);
     return;
   }
-  if (!current) return;
+  if (!current || !event.callId || event.callId !== current.callId) return;
   if (event.event === "ringing") {
-    current.callId = event.callId ?? "";
+    if (!current.placed) return;
     current.ringingAt = Date.now();
     const streamPath = current.agentPath!;
     void record("call-placed", {
@@ -1019,17 +816,22 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
       reportTo: current.reportTo ?? null,
       streamPath,
     });
-    current.placed?.resolve({ callId: current.callId, ringing: true, streamPath });
+    current.placed.resolve({ callId: current.callId, ringing: true, streamPath });
     current.placed = null;
     return;
   }
   if (event.event === "failed") {
-    if (current.direction === "out" && current.ringingAt === null)
+    if (current.placed)
       void finished(current, event.reason ?? "the call could not be placed", false);
     return;
   }
-  // an announced call this lend turned away ends too: only the call being carried is acted on
-  if (event.callId !== current.callId) return;
+  if (event.event === "mic") {
+    if (!event.pcm || current.answeredAt === null) return;
+    current.voice?.sendMicFrame(event.pcm);
+    if (soundLevel(event.pcm) > PERSON_SOUND_LEVEL)
+      current.spokeAt = current.personHeardAt = Date.now();
+    return;
+  }
   if (event.event === "answered") {
     current.answeredAt = Date.now();
     watchLimits(current);
@@ -1061,74 +863,16 @@ function onBridgeEvent(line: Line, event: BridgeEvent): void {
   }
 }
 
-/** The line's `jeeves-phone serve`, kept running: started again a few seconds after it exits. A
- *  line's bridge exiting touches no other line. */
-function startBridge(line: Line): void {
-  const child = spawn(BRIDGE, ["serve"], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, ...line.env },
-  });
-  line.child = child;
-  child.stderr.on("data", (chunk: Buffer) => process.stderr.write(chunk));
-  createInterface({ input: child.stdout }).on("line", (said) => {
-    let event: BridgeEvent;
-    try {
-      event = JSON.parse(said) as BridgeEvent;
-    } catch {
-      return;
-    }
-    onBridgeEvent(line, event);
-  });
-  child.on("exit", (code) => {
-    if (line.child === child) line.child = null;
-    line.ready = false;
-    console.error(
-      `phone-calls: jeeves-phone${named(line)} exited (${String(code)}); starting it again in 5 s`,
-    );
-    if (active?.line === line)
-      void finished(active, `the call process ended (${String(code)})`, active.answeredAt !== null);
-    setTimeout(() => startBridge(line), 5000);
-  });
-}
-
 export default async function provide(connection: { itx: Mind }) {
   const reconnected = itx !== undefined;
   itx = connection.itx;
   if (reconnected) carryOver(connection.itx);
   provisionAnswered(connection.itx);
-  // `iterate provide` calls this again on each reconnection: the lines stay as they are
-  if (!bridgesStarted)
-    for (const line of lines.values()) {
-      if (line.missing)
-        console.error(`phone-calls: the line ${line.number} is not started: ${line.missing}`);
-      else startBridge(line);
-    }
-  bridgesStarted = true;
-  const all = [...lines.values()];
+  if (!reconnected) startLines();
   const numbers = [...ALLOWED].map((n) => `+${n}`).join(", ") || "nobody";
   return {
     call,
-    /** Send DTMF tones (`0-9`, `*`, `#`, `A-D`, `,` for 500 ms pause) on the call in progress. */
-    dtmf(digits: string) {
-      if (!active) return { sent: false, reason: "no active call" };
-      const cleaned = String(digits ?? "")
-        .toUpperCase()
-        .replace(/[^0-9*#A-D,W]/g, "");
-      if (!cleaned) throw new Error("dtmf: provide at least one digit (0-9, *, #, A-D, or ,)");
-      tell(active.line, { dtmf: cleaned });
-      void record("dtmf-sent", {
-        callId: active.callId,
-        line: active.line.number,
-        digits: cleaned,
-      });
-      return { sent: true, callId: active.callId, digits: cleaned };
-    },
-    /** End the call in progress, if any. */
-    hangup() {
-      if (!active) return { hungUp: false };
-      tell(active.line, { hangup: true });
-      return { hungUp: true, callId: active.callId };
-    },
+    ...callControls(() => active, finished, record),
     /** The call in progress, or null. */
     status() {
       return active
@@ -1145,10 +889,10 @@ export default async function provide(connection: { itx: Mind }) {
     },
     /** The lend's numbers, the default first, each `ready` while it is registered. */
     lines() {
-      return all.map((line) => ({ number: line.number, ready: line.ready }));
+      return lines.map((line) => ({ number: line.number, ready: line.ready }));
     },
     __describe: () => ({
-      instructions: `${all.length > 1 ? `Phone calls on the agents' own numbers (${all.map((line, index) => `${line.number}${index ? "" : ", the default"}`).join("; ")}), over the real phone network. call({ to, from, opening, brief, reportTo }) rings a person's phone from \`from\`, one of those numbers in any spelling (the default ${defaultLine().number} unless given; lines() says which are registered):` : `Phone calls on the agents' own number${defaultLine().number ? ` (${defaultLine().number})` : ""}, over the real phone network. call({ to, opening, brief, reportTo }) rings a person's phone:`} the voice is connected first, then the phone rings (it answers { callId, ringing, streamPath } once it does; the ring gives up after ${String(RING_SECONDS)} s). When they answer they are talking to a voice agent of this mind: the person's own agent (streamPath, /agents/voice/phone-<their digits>), which keeps every call with them but not your conversation. It says \`opening\` first, and \`brief\` is all it knows about why you called, so put everything in it. A call FROM one of the same numbers is picked up the same way; to say something particular when a person next rings, leave a note first: await itx.kv.put('phone-calls/answer/<their digits>', JSON.stringify({ opening, brief, until })) (WhatsApp's whatsapp-calls/answer/<digits> note is read too). A caller's number can be faked on the phone network: the call's agent is told the caller is unverified, and a yes for money, deleting or messages to others is asked for on WhatsApp. One call at a time, WhatsApp calls included. dtmf(digits) sends RFC 2833/4733 DTMF tones (0-9, *, #, A-D, or , for a 500 ms pause) on the active call, hangup() ends it, status() answers the call in progress. Facts land on ${LOG_PATH} (phone-calls/call-placed or call-received, call-answered, call-ended with direction, the transcript and the call's metrics); with reportTo (your own agent path) you are messaged what was said when a call you placed ends. It may ring anyone; it answers only ${numbers}.`,
+      instructions: `${lines.length > 1 ? `Phone calls on the agents' own numbers (${lines.map((line, index) => `${line.number}${index ? "" : ", the default"}`).join("; ")}), over the real phone network. call({ to, from, opening, brief, reportTo }) rings a person's phone from \`from\`, one of those numbers in any spelling (the default ${lines[0]!.number} unless given; lines() says which are registered):` : `Phone calls on the agents' own number${lines[0]!.number ? ` (${lines[0]!.number})` : ""}, over the real phone network. call({ to, opening, brief, reportTo }) rings a person's phone:`} the voice is connected first, then the phone rings (it answers { callId, ringing, streamPath } once it does; the ring gives up after ${String(RING_SECONDS)} s). When they answer they are talking to a voice agent of this mind: the person's own agent (streamPath, /agents/voice/phone-<their digits>), which keeps every call with them but not your conversation. It says \`opening\` first, and \`brief\` is all it knows about why you called, so put everything in it. A call FROM one of the same numbers is picked up the same way; to say something particular when a person next rings, leave a note first: await itx.kv.put('phone-calls/answer/<their digits>', JSON.stringify({ opening, brief, until })). A caller's number can be faked on the phone network: the call's agent is told the caller is unverified, and a yes for money, deleting or messages to others is asked for on WhatsApp. One call at a time, WhatsApp calls included. dtmf(callId, digits) sends RFC 2833/4733 DTMF tones (0-9, *, #, A-D, or , for a 500 ms pause) on that call. hangup(callId) ends it. Use the ID returned by call() or shown by status() for the intended call. Facts land on ${LOG_PATH} (phone-calls/call-placed or call-received, call-answered, call-ended with direction, the transcript and the call's metrics); with reportTo (your own agent path) you are messaged what was said when a call you placed ends. It may ring anyone; it answers only ${numbers}.`,
       functions: ["call", "dtmf", "hangup", "status", "lines"],
     }),
   };

@@ -1,29 +1,31 @@
-// serve.go — the phone line, kept registered, with its calls on stdin and stdout for a parent
-// process that carries their audio somewhere else (calls.ts, which carries it to the mind's
-// voice processor). It speaks the WhatsApp bridge's protocol (whatsapp-calls/serve.go) line for
-// line, so the two lends drive their bridges the same way: it places calls, and it is rung: an
-// incoming call is announced and left ringing until the parent says to answer it (or to reject
-// it, which only this bridge has). One call at a time has its audio carried. Both directions are
-// JSON lines; audio is 16 kHz mono PCM16, little-endian, base64: the voice processor's own format.
+// serve.go keeps one line registered for the TypeScript adapter. Only the
+// call named in a command may play audio, receive digits or hang up.
+// The parent can answer or reject an incoming call while it rings.
+// Each JSON line carries one command or event. Audio is 16 kHz mono PCM16,
+// little-endian, base64 encoded.
 //
-//	stdin   {"call":"+44…","ring":45}   ring the number, giving up after `ring` seconds
+//	stdin   {"callId":"…","call":"+44…","ring":45}   ring the number, giving up after `ring` seconds
 //	        {"answer":"<callId>"}       answer the incoming call that was announced
 //	        {"reject":"<callId>"}       turn the incoming call away (480: the line's own fallback,
 //	                                    voicemail or another number, takes it)
-//	        {"pcm":"…"}                 audio to say to the person, queued and played in order
-//	        {"last":true}               nothing more is coming for this answer (may ride on a pcm line)
-//	        {"clear":true}              drop what is queued (the person spoke over the voice)
-//	        {"hangup":true}             end the call in progress
+//	        {"callId":"…","pcm":"…"}    audio to say to the person, queued and played in order
+//	        {"callId":"…","liveSource":"…","pcm":"…"}   audio with one removable live source
+//	        {"callId":"…","liveSource":"…","pcm":"…","withoutLive":"…"}  matching PCM without that source
+//	        {"callId":"…","retireLive":"…"}             retire its queued audio
+//	        {"callId":"…","last":true}  nothing more is coming for this answer (may ride on a pcm line)
+//	        {"callId":"…","clear":true} drop what is queued (the person spoke over the voice)
+//	        {"callId":"…","dtmf":"5"}   send digits on this call
+//	        {"callId":"…","hangup":true} end the call in progress
 //	stdout  {"event":"ready","self":"+44…"}                   registered: calls can be placed and come in
 //	        {"event":"incoming","callId":"…","number":"44…"}  someone is ringing (number: digits with
 //	                                                          the country code, "" when the network
 //	                                                          does not vouch for it; also "from", the
-//	                                                          caller as the line gave it, "name",
-//	                                                          "untrusted", "video" and "group")
+//	                                                          caller as the line gave it, "name"
+//	                                                          and "untrusted")
 //	        {"event":"ringing","callId":"…"}                  the call asked for is ringing
-//	        {"event":"failed","reason":"…"}                   the call asked for could not be placed
+//	        {"event":"failed","callId":"…","reason":"…"}                   the call asked for could not be placed
 //	        {"event":"answered","callId":"…"}                 the call is up, either direction of call
-//	        {"event":"mic","pcm":"…"}                         what the person says, one 60 ms frame a line
+//	        {"event":"mic","callId":"…","pcm":"…"}            what the person says, one 60 ms frame a line
 //	        {"event":"ended","callId":"…","reason":"…","answered":true,"stats":{…}}
 //	                                                          (and "recording": a WAV of the call's
 //	                                                          line, with PHONE_CALLS_RECORD_DIR: record.go)
@@ -134,15 +136,19 @@ type liveCall struct {
 }
 
 type serveInput struct {
-	Call   string `json:"call"`
-	Ring   int    `json:"ring"`
-	Answer string `json:"answer"`
-	Reject string `json:"reject"`
-	PCM    string `json:"pcm"`
-	Last   bool   `json:"last"`
-	Clear  bool   `json:"clear"`
-	DTMF   string `json:"dtmf"`
-	Hangup bool   `json:"hangup"`
+	CallID      string  `json:"callId"`
+	LiveSource  string  `json:"liveSource"`
+	WithoutLive *string `json:"withoutLive"`
+	RetireLive  string  `json:"retireLive"`
+	Call        string  `json:"call"`
+	Ring        int     `json:"ring"`
+	Answer      string  `json:"answer"`
+	Reject      string  `json:"reject"`
+	PCM         string  `json:"pcm"`
+	Last        bool    `json:"last"`
+	Clear       bool    `json:"clear"`
+	DTMF        string  `json:"dtmf"`
+	Hangup      bool    `json:"hangup"`
 }
 
 // server is the process's state: the line, the call whose audio is carried, and the incoming calls
@@ -424,7 +430,7 @@ func (s *server) finish(lc *liveCall, reason string) {
 		s.mu.Unlock()
 		s.log.Info().Str("call_id", lc.id).Str("direction", lc.direction).Str("reason", reason).Bool("answered", lc.accepted.Load()).Msg("call over")
 		if lc.direction == "out" && !lc.rang.Load() {
-			s.emit(map[string]any{"event": "failed", "reason": reason})
+			s.emit(map[string]any{"event": "failed", "callId": lc.id, "reason": reason})
 			return
 		}
 		event := map[string]any{
@@ -523,6 +529,10 @@ func (s *server) sendLoop(lc *liveCall, writer *diago.DTMFWriter) {
 		case <-lc.done:
 			return
 		case <-tick.C:
+			// A slow write can leave both the tick and done ready.
+			if lc.ended.Load() {
+				return
+			}
 		}
 		if dtmfGap > 0 {
 			dtmfGap--
@@ -619,7 +629,7 @@ func (s *server) receiveLoop(lc *liveCall, med *diago.DialogMedia) {
 				binary.LittleEndian.PutUint16(pcm[2*i:], uint16(sample))
 			}
 			pending = append(pending[:0], pending[micFrameSamples:]...)
-			s.emit(map[string]any{"event": "mic", "pcm": base64.StdEncoding.EncodeToString(pcm)})
+			s.emit(map[string]any{"event": "mic", "callId": lc.id, "pcm": base64.StdEncoding.EncodeToString(pcm)})
 		}
 	}
 }
@@ -647,7 +657,7 @@ func (s *server) onInvite(d *diago.DialogServerSession) {
 	}
 	s.emit(map[string]any{
 		"event": "incoming", "callId": lc.id, "number": number, "from": raw, "name": name,
-		"untrusted": !trusted, "video": false, "group": false,
+		"untrusted": !trusted,
 	})
 	limit := time.NewTimer(s.conf.RingLimit)
 	defer limit.Stop()
@@ -749,17 +759,26 @@ func (s *server) reject(callID string) {
 
 // place rings target (E.164, "+44…"; or one of the line's own service codes, "*105") and gives up
 // when nobody has answered after `ring`.
-func (s *server) place(target string, ring time.Duration) {
-	lc := &liveCall{id: newID(), direction: "out", voice: newVoiceQueue(), done: make(chan struct{}), dtmf: make(chan rune, 64)}
+func (s *server) place(callID, target string, ring time.Duration) {
+	lc := &liveCall{id: callID, direction: "out", voice: newVoiceQueue(), done: make(chan struct{}), dtmf: make(chan rune, 64)}
 	s.mu.Lock()
 	if s.active != nil {
 		s.mu.Unlock()
-		s.emit(map[string]any{"event": "failed", "reason": "a call is already in progress"})
+		s.emit(map[string]any{"event": "failed", "callId": callID, "reason": "a call is already in progress"})
 		return
 	}
+	// Publish the call and its cancellation before stdin can deliver a hangup.
+	ringing, cancel := context.WithCancel(s.ctx)
+	lc.cancel = cancel
 	s.active = lc
 	s.mu.Unlock()
+	go func() {
+		defer cancel()
+		s.dial(ringing, lc, target, ring)
+	}()
+}
 
+func (s *server) dial(ringing context.Context, lc *liveCall, target string, ring time.Duration) {
 	recipient := sip.Uri{Scheme: "sip", User: target, Host: s.conf.Domain}
 	d, err := s.dg.NewDialog(recipient, diago.NewDialogOptions{})
 	if err != nil {
@@ -770,11 +789,9 @@ func (s *server) place(target string, ring time.Duration) {
 	if destination := s.destination(); destination != "" {
 		d.InviteRequest.SetDestination(destination)
 	}
-	ringing, cancel := context.WithCancel(s.ctx)
-	defer cancel()
-	lc.mu.Lock()
-	lc.cancel = cancel
-	lc.mu.Unlock()
+	if lc.ended.Load() {
+		return
+	}
 	noAnswer := time.AfterFunc(ring, func() {
 		if !lc.accepted.Load() {
 			s.hangUp(lc, "no answer")
@@ -909,32 +926,51 @@ func callerNumber(raw string) (string, bool) {
 // handle acts on one line of stdin.
 func (s *server) handle(input serveInput) {
 	if input.Call != "" {
+		// The adapter also supplies the recording basename for outgoing calls.
+		if input.CallID == "" || filepath.Base(input.CallID) != input.CallID {
+			return
+		}
 		ring := 45
 		if input.Ring > 0 {
 			ring = input.Ring
 		}
-		go s.place(input.Call, time.Duration(ring)*time.Second)
+		s.place(input.CallID, input.Call, time.Duration(ring)*time.Second)
 		return
 	}
 	if input.Answer != "" {
-		go s.answer(input.Answer)
+		s.answer(input.Answer)
 		return
 	}
 	if input.Reject != "" {
-		go s.reject(input.Reject)
+		s.reject(input.Reject)
 		return
 	}
 	s.mu.Lock()
 	lc := s.active
 	s.mu.Unlock()
-	if lc == nil {
+	if lc == nil || input.CallID == "" || input.CallID != lc.id {
+		return
+	}
+	pcm, err := base64.StdEncoding.DecodeString(input.PCM)
+	var alternate []byte
+	if input.WithoutLive != nil {
+		if input.LiveSource == "" || input.RetireLive != "" || err != nil || len(pcm) == 0 || len(pcm)%2 != 0 {
+			return
+		}
+		alternate, err = base64.StdEncoding.DecodeString(*input.WithoutLive)
+		if err != nil || len(alternate) != len(pcm) {
+			return
+		}
+	}
+	if input.RetireLive != "" {
+		lc.voice.retireLive(input.RetireLive)
 		return
 	}
 	if input.Clear {
 		lc.voice.clear()
 	}
-	if pcm, err := base64.StdEncoding.DecodeString(input.PCM); input.PCM != "" && err == nil {
-		lc.voice.push(pcm, input.Last)
+	if input.PCM != "" && err == nil {
+		lc.voice.push(pcm, input.LiveSource, alternate, input.Last)
 	} else if input.Last {
 		lc.voice.last()
 	}

@@ -1,4 +1,4 @@
-// lines.test.ts — one lend with several numbers (PHONE_SIP_NUMBERS), a pretend `jeeves-phone serve`
+// lines.test.ts — one lend with several numbers (PHONE_SIP_NUMBERS), a pretend `jeeves-phone line`
 // for each: each bridge gets its own number, password file and SIP port; a line with no password
 // file is not started; a call placed `from` the second number goes through the second bridge, and
 // `from` a number that is not the lend's is refused; a call that rings the second line is picked
@@ -102,7 +102,7 @@ test("one lend, several numbers: each line its own bridge, one call at a time ac
       event.type === "events.iterate.com/agent/context-added" && event.path === placed.streamPath,
   )!.payload.content as string;
   assert.match(brief, /The call is on your number \+447700900011\./);
-  lent.hangup();
+  lent.hangup(placed.callId);
   await until("its end", () => recorded("call-ended")[0]);
   assert.ok(bridgeHeard(SECOND).some((line) => line.hangup));
   assert.ok(!bridgeHeard(FIRST).some((line) => line.hangup));
@@ -111,10 +111,10 @@ test("one lend, several numbers: each line its own bridge, one call at a time ac
   assert.equal(recorded("call-ended")[0]!.payload.line, "+447700900011");
 
   // no `from`: the default line
-  await lent.call({ to: "+44 7700 900001" });
+  const first = await lent.call({ to: "+44 7700 900001" });
   assert.equal(lent.status()?.line, "+447700900010");
   assert.ok(bridgeHeard(FIRST).some((line) => line.call === "+447700900001"));
-  lent.hangup();
+  lent.hangup(first.callId);
   await until("its end", () => recorded("call-ended")[1]);
 
   // a call rings the second line: picked up there; one on the first meanwhile is turned away
@@ -158,17 +158,23 @@ test("one lend, several numbers: each line its own bridge, one call at a time ac
 
   // a call on the first line; the second line's bridge dies: the call goes on, the line comes back
   const { callId } = await lent.call({ to: "+44 7700 900001" });
+  assert.equal(lent.hangup(placed.callId).hungUp, false);
+  assert.equal(lent.dtmf(placed.callId, "9").sent, false);
   lineSays(SECOND, { exit: 1 });
   await until("the second line down", () => !lent.lines()[1]!.ready);
   const micFrames = () =>
     mind.events.filter((event) => event.type === "events.iterate.com/voice-agent/mic-frame").length;
-  lineSays(FIRST, { event: "mic", pcm: Buffer.alloc(32).toString("base64") });
-  await until("a microphone frame from the first line", () => micFrames() === 1);
+  const pcm = Buffer.alloc(32).toString("base64");
+  lineSays(FIRST, { event: "mic", callId: "in-1", pcm });
+  lineSays(FIRST, { event: "mic", pcm });
+  lineSays(FIRST, { event: "mic", callId, pcm });
+  await until("a microphone frame from the first line", () => micFrames() > 0);
+  assert.equal(micFrames(), 1);
   assert.equal(lent.status()?.callId, callId);
   assert.equal(recorded("call-ended").length, 3, "the call on the first line did not end");
   await until("the second line started again", () => lent.lines()[1]!.ready, 8_000);
   assert.equal(lent.status()?.callId, callId);
-  assert.deepEqual(lent.hangup(), { hungUp: true, callId });
+  assert.deepEqual(lent.hangup(callId), { hungUp: true, callId });
   const ended = await until("its end", () => recorded("call-ended")[3]);
   assert.equal(ended.payload.reason, "hung up");
   assert.equal(ended.payload.line, "+447700900010");

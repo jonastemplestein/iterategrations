@@ -153,11 +153,11 @@ func TestVoiceQueue(t *testing.T) {
 	if q.readFrame() != nil {
 		t.Fatal("an empty queue played")
 	}
-	q.push(pcm(voiceFrame), false) // 20 ms: gathers until 180 ms or 240 ms
+	q.push(pcm(voiceFrame), "", nil, false) // 20 ms: gathers until 180 ms or 240 ms
 	if q.readFrame() != nil {
 		t.Fatal("played before enough was queued")
 	}
-	q.push(pcm(startPlayingAfterSamples), false)
+	q.push(pcm(startPlayingAfterSamples), "", nil, false)
 	if q.readFrame() == nil {
 		t.Fatal("did not play with 200 ms queued")
 	}
@@ -167,8 +167,7 @@ func TestVoiceQueue(t *testing.T) {
 		t.Fatalf("stats %+v", stats)
 	}
 	// a short complete answer plays at once, and ends without an underrun
-	q.push(pcm(voiceFrame/2), false)
-	q.last()
+	q.push(pcm(voiceFrame/2), "", nil, true)
 	if frame := q.readFrame(); len(frame) != voiceFrame {
 		t.Fatal("a complete answer waited")
 	}
@@ -176,13 +175,13 @@ func TestVoiceQueue(t *testing.T) {
 		t.Fatal("a complete answer counted as a gap")
 	}
 	// a short answer still plays once it has waited long enough
-	q.push(pcm(voiceFrame), false)
+	q.push(pcm(voiceFrame), "", nil, false)
 	time.Sleep(startPlayingAfter + 10*time.Millisecond)
 	if q.readFrame() == nil {
 		t.Fatal("a short answer never played")
 	}
 	// the person spoke over it: dropped
-	q.push(pcm(10*voiceFrame), false)
+	q.push(pcm(10*voiceFrame), "", nil, false)
 	q.clear()
 	if q.readFrame() != nil || q.snapshot().Cleared != 1 {
 		t.Fatal("clear left audio queued")

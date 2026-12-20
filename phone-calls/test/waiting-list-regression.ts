@@ -130,7 +130,7 @@ try {
   const ended = () => mind.events.filter((e) => e.type === "phone-calls/call-ended");
   const end = async () => {
     const count = ended().length;
-    bridge.hangup();
+    bridge.hangup(bridge.status()!.callId);
     await until("ended", () => ended().length > count);
     return ended().at(-1)!.payload;
   };
