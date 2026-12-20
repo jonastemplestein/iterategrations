@@ -311,12 +311,34 @@ func TestAnsweredCallWithNoAudioIsEnded(t *testing.T) {
 	incoming := h.expect("incoming")
 	h.server.handle(serveInput{Answer: incoming["callId"].(string)})
 	h.expect("answered")
+	// "ended" is reported before the BYE goes out. Watch the BYE itself, so that teardown
+	// does not take the peer away under it.
+	h.server.mu.Lock()
+	lc := h.server.active
+	h.server.mu.Unlock()
+	if lc == nil {
+		t.Fatal("no active call after answered")
+	}
+	byeDone := make(chan struct{})
+	lc.mu.Lock()
+	bye := lc.bye
+	lc.bye = func() {
+		defer close(byeDone)
+		bye()
+	}
+	// finish sets ended before hangUp reads bye under this lock.
+	early := bye == nil || lc.ended.Load()
+	lc.mu.Unlock()
+	if early {
+		t.Fatal("the call ended before its BYE could be watched")
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	if ended := h.expect("ended"); ended["reason"] != noAudio {
 		t.Fatalf("ended %v", ended)
 	}
+	<-byeDone
 }
 
 func TestSendLoopTickAfterEnd(t *testing.T) {
